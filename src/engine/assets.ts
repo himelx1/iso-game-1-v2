@@ -6,8 +6,11 @@ export const SNOW_TILE_URL =
   'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/snowbiometile.png';
 export const DESERT_TILE_URL =
   'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/tiledesertbiome.png';
-export const STONE_TILE_URL =
-  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/stonebiometile.png';
+
+export const UNDERWATER_TILE_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/underwater-tile.png';
+export const WATER_TILE_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/water-tile.png';
 
 export const RED_TREE_URL =
   'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/tree1normalbiomeredcolour.png';
@@ -28,9 +31,20 @@ export const DESERT_CACTUS_URL =
 export const DESERT_CACTUS_HIGHLIGHTED_URL =
   'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/Tree/tree1-desertbiome-cactus-highlight.png';
 
+export const WALKING_DESERT_SFX_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/walking-desertbiome.wav';
+
 export type TreeModelId = 'tree1' | (string & {});
-export type TreeBiomeId = 'grass' | 'snow' | 'desert' | 'stone' | (string & {});
+export type TreeBiomeId = 'grass' | 'snow' | 'desert' | (string & {});
+export type FootstepBiomeId = 'grass' | 'desert' | 'snow';
 export type TreeColorId = 'green' | 'yellow' | 'red' | 'cactus' | (string & {});
+
+export interface FootstepAudioAsset {
+  url: string;
+  data: ArrayBuffer | null;
+}
+
+export type BiomeFootstepAudioMap = Record<FootstepBiomeId, FootstepAudioAsset>;
 
 export interface TreeVariantSpritePair {
   normal: HTMLImageElement;
@@ -57,7 +71,8 @@ export interface TerrainAssets {
   grassImage: HTMLImageElement;
   snowImage: HTMLImageElement;
   desertImage: HTMLImageElement;
-  stoneImage: HTMLImageElement;
+  underwaterImage: HTMLImageElement;
+  waterImage: HTMLImageElement;
   greenTreeImage: HTMLImageElement;
   yellowTreeImage: HTMLImageElement;
   redTreeImage: HTMLImageElement;
@@ -67,10 +82,11 @@ export interface TerrainAssets {
   desertCactusImage: HTMLImageElement;
   desertCactusHighlightedImage: HTMLImageElement;
   trees: TreeAssetRegistry;
+  footsteps: BiomeFootstepAudioMap;
   grassSide: BiomeSidePalette;
   snowSide: BiomeSidePalette;
   desertSide: BiomeSidePalette;
-  stoneSide: BiomeSidePalette;
+  underwaterSide: BiomeSidePalette;
   loaded: boolean;
 }
 
@@ -107,15 +123,15 @@ const DEFAULT_DESERT_SIDE: BiomeSidePalette = {
   cornerEdge: '#452827',
 };
 
-const DEFAULT_STONE_SIDE: BiomeSidePalette = {
-  leftLip: '#6b747c',
-  rightLip: '#4a5460',
-  leftBody: '#874d44',
-  rightBody: '#623934',
-  rimHighlight: '#a5abb0',
-  rimShade: '#5c646b',
-  cliffCrease: 'rgba(20, 24, 30, 0.38)',
-  cornerEdge: '#361e20',
+const DEFAULT_UNDERWATER_SIDE: BiomeSidePalette = {
+  leftLip: '#426a75',
+  rightLip: '#31525c',
+  leftBody: '#2b4752',
+  rightBody: '#1e333c',
+  rimHighlight: '#67939c',
+  rimShade: '#355661',
+  cliffCrease: 'rgba(8, 22, 34, 0.42)',
+  cornerEdge: '#15252d',
 };
 
 function rgbToHex(r: number, g: number, b: number): string {
@@ -129,7 +145,11 @@ function shadeHex(r: number, g: number, b: number, factor: number): string {
 }
 
 function liftHex(r: number, g: number, b: number, amount: number): string {
-  return rgbToHex(r + (255 - r) * amount, g + (255 - g) * amount, b + (255 - b) * amount);
+  return rgbToHex(
+    r + (255 - r) * amount,
+    g + (255 - g) * amount,
+    b + (255 - b) * amount
+  );
 }
 
 /**
@@ -166,14 +186,22 @@ function sampleSidePaletteFromImage(
     const [edgeR, edgeG, edgeB, edgeA] = getPixel(0, Math.min(h - 1, 18));
 
     const leftLip =
-      leftLipA > 200 ? rgbToHex(leftLipR, leftLipG, leftLipB) : shadeHex(topR, topG, topB, 0.72);
+      leftLipA > 200
+        ? rgbToHex(leftLipR, leftLipG, leftLipB)
+        : shadeHex(topR, topG, topB, 0.72);
     const rightLip =
-      rightLipA > 200 ? rgbToHex(rightLipR, rightLipG, rightLipB) : shadeHex(topR, topG, topB, 0.52);
+      rightLipA > 200
+        ? rgbToHex(rightLipR, rightLipG, rightLipB)
+        : shadeHex(topR, topG, topB, 0.52);
 
     const leftBody =
-      leftBodyA > 200 ? rgbToHex(leftBodyR, leftBodyG, leftBodyB) : shadeHex(topR, topG, topB, 0.56);
+      leftBodyA > 200
+        ? rgbToHex(leftBodyR, leftBodyG, leftBodyB)
+        : shadeHex(topR, topG, topB, 0.56);
     const rightBody =
-      rightBodyA > 200 ? rgbToHex(rightBodyR, rightBodyG, rightBodyB) : shadeHex(topR, topG, topB, 0.42);
+      rightBodyA > 200
+        ? rgbToHex(rightBodyR, rightBodyG, rightBodyB)
+        : shadeHex(topR, topG, topB, 0.42);
     const cornerEdge =
       edgeA > 200 ? rgbToHex(edgeR, edgeG, edgeB) : fallback.cornerEdge;
 
@@ -184,7 +212,9 @@ function sampleSidePaletteFromImage(
       rightBody,
       rimHighlight: liftHex(topR, topG, topB, 0.22),
       rimShade:
-        leftLipA > 200 ? shadeHex(leftLipR, leftLipG, leftLipB, 0.86) : shadeHex(topR, topG, topB, 0.65),
+        leftLipA > 200
+          ? shadeHex(leftLipR, leftLipG, leftLipB, 0.86)
+          : shadeHex(topR, topG, topB, 0.65),
       cliffCrease: fallback.cliffCrease,
       cornerEdge,
     };
@@ -204,11 +234,17 @@ function loadSingleImage(url: string): Promise<HTMLImageElement> {
   });
 }
 
+function loadAudioBufferBytes(url: string): Promise<ArrayBuffer | null> {
+  return fetch(url)
+    .then((res) => (res.ok ? res.arrayBuffer() : null))
+    .catch(() => null);
+}
+
 let cachedPromise: Promise<TerrainAssets> | null = null;
 let cachedAssets: TerrainAssets | null = null;
 
 /**
- * Loads all supplied biome terrain and vegetation images once and caches them for reuse.
+ * Loads all supplied biome terrain, water, vegetation, and audio assets once and caches them for reuse.
  */
 export function loadTerrainAssets(): Promise<TerrainAssets> {
   if (cachedAssets) {
@@ -219,7 +255,8 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
       loadSingleImage(GRASS_TILE_URL),
       loadSingleImage(SNOW_TILE_URL),
       loadSingleImage(DESERT_TILE_URL),
-      loadSingleImage(STONE_TILE_URL),
+      loadSingleImage(UNDERWATER_TILE_URL),
+      loadSingleImage(WATER_TILE_URL),
       loadSingleImage(GREEN_TREE_URL),
       loadSingleImage(YELLOW_TREE_URL),
       loadSingleImage(RED_TREE_URL),
@@ -228,12 +265,14 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
       loadSingleImage(RED_TREE_HIGHLIGHTED_URL),
       loadSingleImage(DESERT_CACTUS_URL),
       loadSingleImage(DESERT_CACTUS_HIGHLIGHTED_URL),
+      loadAudioBufferBytes(WALKING_DESERT_SFX_URL),
     ]).then(
       ([
         grassImage,
         snowImage,
         desertImage,
-        stoneImage,
+        underwaterImage,
+        waterImage,
         greenTreeImage,
         yellowTreeImage,
         redTreeImage,
@@ -242,6 +281,7 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
         redTreeHighlightedImage,
         desertCactusImage,
         desertCactusHighlightedImage,
+        walkingDesertBytes,
       ]) => {
         const trees: TreeAssetRegistry = {
           tree1: {
@@ -268,11 +308,22 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
           },
         };
 
+        const desertWalkAsset: FootstepAudioAsset = {
+          url: WALKING_DESERT_SFX_URL,
+          data: walkingDesertBytes,
+        };
+        const footsteps: BiomeFootstepAudioMap = {
+          grass: desertWalkAsset,
+          desert: desertWalkAsset,
+          snow: desertWalkAsset,
+        };
+
         cachedAssets = {
           grassImage,
           snowImage,
           desertImage,
-          stoneImage,
+          underwaterImage,
+          waterImage,
           greenTreeImage,
           yellowTreeImage,
           redTreeImage,
@@ -282,10 +333,14 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
           desertCactusImage,
           desertCactusHighlightedImage,
           trees,
+          footsteps,
           grassSide: sampleSidePaletteFromImage(grassImage, DEFAULT_GRASS_SIDE),
           snowSide: sampleSidePaletteFromImage(snowImage, DEFAULT_SNOW_SIDE),
           desertSide: sampleSidePaletteFromImage(desertImage, DEFAULT_DESERT_SIDE),
-          stoneSide: sampleSidePaletteFromImage(stoneImage, DEFAULT_STONE_SIDE),
+          underwaterSide: sampleSidePaletteFromImage(
+            underwaterImage,
+            DEFAULT_UNDERWATER_SIDE
+          ),
           loaded: true,
         };
         return cachedAssets;
@@ -295,28 +350,30 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
   return cachedPromise;
 }
 
-export function getBiomeTileImage(assets: TerrainAssets, biome: Biome): HTMLImageElement {
+export function getBiomeTileImage(
+  assets: TerrainAssets,
+  biome: Biome
+): HTMLImageElement {
   switch (biome) {
     case Biome.Snow:
       return assets.snowImage;
     case Biome.Desert:
       return assets.desertImage;
-    case Biome.Stone:
-      return assets.stoneImage;
     case Biome.Grass:
     default:
       return assets.grassImage;
   }
 }
 
-export function getBiomeSidePalette(assets: TerrainAssets, biome: Biome): BiomeSidePalette {
+export function getBiomeSidePalette(
+  assets: TerrainAssets,
+  biome: Biome
+): BiomeSidePalette {
   switch (biome) {
     case Biome.Snow:
       return assets.snowSide;
     case Biome.Desert:
       return assets.desertSide;
-    case Biome.Stone:
-      return assets.stoneSide;
     case Biome.Grass:
     default:
       return assets.grassSide;
@@ -329,12 +386,29 @@ export function biomeToTreeBiomeId(biome: Biome): TreeBiomeId {
       return 'snow';
     case Biome.Desert:
       return 'desert';
-    case Biome.Stone:
-      return 'stone';
     case Biome.Grass:
     default:
       return 'grass';
   }
+}
+
+export function biomeToFootstepId(biome: Biome): FootstepBiomeId {
+  switch (biome) {
+    case Biome.Snow:
+      return 'snow';
+    case Biome.Desert:
+      return 'desert';
+    case Biome.Grass:
+    default:
+      return 'grass';
+  }
+}
+
+export function getBiomeFootstepAsset(
+  assets: TerrainAssets,
+  biome: Biome
+): FootstepAudioAsset {
+  return assets.footsteps[biomeToFootstepId(biome)];
 }
 
 export function treeTypeToColorId(treeType: TreeType): TreeColorId | null {

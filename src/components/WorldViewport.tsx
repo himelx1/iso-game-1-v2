@@ -4,6 +4,7 @@ import { TerrainAssets } from '../engine/assets';
 import { IsometricCamera } from '../engine/camera';
 import { CharacterSpriteSheet } from '../engine/characterSprite';
 import { ChunkManager } from '../engine/chunkManager';
+import { FootstepAudioPlayer } from '../engine/footstepAudio';
 import { PlayerController } from '../engine/playerController';
 import { pickTileAtScreen } from '../engine/projection';
 import {
@@ -12,15 +13,29 @@ import {
   TargetHighlight,
 } from '../engine/renderer';
 import { saveWorldProgress } from '../storage/worldStore';
-import { GridPoint, LEGACY_WORLD_GEN_VERSION, WorldRecord } from '../types/world';
+import {
+  GridPoint,
+  LEGACY_WORLD_GEN_VERSION,
+  WorldRecord,
+} from '../types/world';
 
 interface WorldViewportProps {
   world: WorldRecord;
   assets: TerrainAssets;
+  preloadedManager?: ChunkManager | null;
+  preloadedSprites?: CharacterSpriteSheet | null;
+  onFirstFrameRendered?: () => void;
   onExit: () => void;
 }
 
-export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
+export function WorldViewport({
+  world,
+  assets,
+  preloadedManager = null,
+  preloadedSprites = null,
+  onFirstFrameRendered,
+  onExit,
+}: WorldViewportProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [exiting, setExiting] = useState(false);
@@ -29,9 +44,13 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
   const chunkManagerRef = useRef<ChunkManager | null>(null);
   const playerRef = useRef<PlayerController | null>(null);
   const cameraRef = useRef<IsometricCamera | null>(null);
-  const spritesRef = useRef<CharacterSpriteSheet | null>(null);
+  const spritesRef = useRef<CharacterSpriteSheet | null>(preloadedSprites);
+  const footstepAudioRef = useRef<FootstepAudioPlayer | null>(null);
   const assetsRef = useRef<TerrainAssets>(assets);
   assetsRef.current = assets;
+  const onFirstFrameRenderedRef = useRef(onFirstFrameRendered);
+  onFirstFrameRenderedRef.current = onFirstFrameRendered;
+  const firstFrameSentRef = useRef(false);
   const highlightedTreeRef = useRef<GridPoint | null>(null);
   const lastSavedPosRef = useRef<{ x: number; y: number; z: number }>({
     x: world.playerX,
@@ -68,10 +87,15 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
 
   // Initialize deterministic world, chunk cache, player, and camera
   useEffect(() => {
-    const manager = new ChunkManager(
-      world.seed,
-      world.worldGenVersion ?? LEGACY_WORLD_GEN_VERSION
-    );
+    firstFrameSentRef.current = false;
+    const expectedVersion = world.worldGenVersion ?? LEGACY_WORLD_GEN_VERSION;
+    const canReuseManager =
+      preloadedManager !== null &&
+      preloadedManager.seed === world.seed &&
+      preloadedManager.worldGenVersion === expectedVersion;
+    const manager = canReuseManager
+      ? preloadedManager
+      : new ChunkManager(world.seed, expectedVersion);
     manager.preloadAround(world.playerX, world.playerY);
     const roundedX = Math.round(world.playerX);
     const roundedY = Math.round(world.playerY);
@@ -87,10 +111,10 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
     const camera = new IsometricCamera();
     const w = window.innerWidth || 390;
     const h = window.innerHeight || 844;
-    camera.resetToTarget(player.worldX, player.worldY, player.worldZ, w, h);
+    camera.resetToTarget(player.worldX, player.worldY, player.renderZ, w, h);
 
     if (!spritesRef.current) {
-      spritesRef.current = new CharacterSpriteSheet();
+      spritesRef.current = preloadedSprites ?? new CharacterSpriteSheet();
     }
 
     chunkManagerRef.current = manager;
@@ -98,7 +122,30 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
     cameraRef.current = camera;
     highlightedTreeRef.current = null;
     lastSavedPosRef.current = { x: safeTile.x, y: safeTile.y, z: actualZ };
-  }, [world]);
+  }, [world, preloadedManager, preloadedSprites]);
+
+  // Footstep audio player lifecycle and mobile browser gesture unlock
+  useEffect(() => {
+    const audio = new FootstepAudioPlayer(assets);
+    footstepAudioRef.current = audio;
+
+    const handleUnlock = () => {
+      audio.unlock();
+    };
+    window.addEventListener('pointerdown', handleUnlock, { passive: true });
+    window.addEventListener('touchstart', handleUnlock, { passive: true });
+    window.addEventListener('keydown', handleUnlock, { passive: true });
+
+    return () => {
+      window.removeEventListener('pointerdown', handleUnlock);
+      window.removeEventListener('touchstart', handleUnlock);
+      window.removeEventListener('keydown', handleUnlock);
+      audio.dispose();
+      if (footstepAudioRef.current === audio) {
+        footstepAudioRef.current = null;
+      }
+    };
+  }, [assets]);
 
   // Render loop + periodic/lifecycle autosave
   useEffect(() => {
@@ -133,6 +180,19 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
       if (manager && player && camera && sprites) {
         const wasWalking = player.isWalking;
         player.update(dt, manager);
+        const footstepBiome = manager.getBiomeAt(
+          Math.round(player.worldX),
+          Math.round(player.worldY)
+        );
+        const isClimbing =
+          !player.isSwimming &&
+          (player.motionState === 'climbUp' || player.motionState === 'climbDown');
+        footstepAudioRef.current?.update(
+          dt,
+          player.isWalking && !player.isSwimming,
+          footstepBiome,
+          isClimbing
+        );
         manager.updateAroundPlayer(
           player.worldX,
           player.worldY,
@@ -140,7 +200,7 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
           player.moveDirY,
           2
         );
-        camera.follow(player.worldX, player.worldY, player.worldZ, dt);
+        camera.follow(player.worldX, player.worldY, player.renderZ, dt);
 
         timeSinceSave += dt;
         const finishedWalk = wasWalking && !player.isWalking;
@@ -180,6 +240,9 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
             worldX: player.worldX,
             worldY: player.worldY,
             worldZ: player.worldZ,
+            renderZ: player.renderZ,
+            isSwimming: player.isSwimming,
+            isMoving: player.isWalking,
             sprite,
             depthOrder: player.depthOrder,
             occlusionZ: player.occlusionZ,
@@ -191,6 +254,11 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
           dpr,
           highlightedTreeRef.current
         );
+
+        if (!firstFrameSentRef.current) {
+          firstFrameSentRef.current = true;
+          onFirstFrameRenderedRef.current?.();
+        }
       }
 
       rafId = requestAnimationFrame(frame);
@@ -200,10 +268,12 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'hidden') {
+        footstepAudioRef.current?.stop();
         void persistProgress();
       }
     };
     const handlePageHide = () => {
+      footstepAudioRef.current?.stop();
       void persistProgress();
     };
 
@@ -238,6 +308,7 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
 
     const handlePointerDown = (e: PointerEvent) => {
       e.preventDefault();
+      footstepAudioRef.current?.unlock();
       try {
         canvas.setPointerCapture(e.pointerId);
       } catch {
@@ -298,6 +369,9 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
                   worldX: player.worldX,
                   worldY: player.worldY,
                   worldZ: player.worldZ,
+                  renderZ: player.renderZ,
+                  isSwimming: player.isSwimming,
+                  isMoving: player.isWalking,
                   sprite: sprites.getSprite(
                     player.direction,
                     player.motionState,

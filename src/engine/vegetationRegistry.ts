@@ -15,7 +15,12 @@ import {
   WeightedDesertVariant,
 } from './desertVegetationGenerator';
 import { ElevationGenerator } from './elevationGenerator';
-import { DEFAULT_TREE_CONFIG, TreeGenerator } from './treeGenerator';
+import {
+  DEFAULT_GRASS_TREE_VARIANTS,
+  DEFAULT_TREE_CONFIG,
+  SNOW_TREE_VARIANTS,
+  TreeGenerator,
+} from './treeGenerator';
 
 /**
  * Exact trunk/root ground-contact pixel inside the 31x43 grass tree sprite.
@@ -153,7 +158,15 @@ export const GRASS_VEGETATION_CONFIG: BiomeVegetationConfig = {
     worldSeed: number,
     biomeGen: BiomeGenerator,
     elevationGen: ElevationGenerator
-  ) => new TreeGenerator(worldSeed, biomeGen, elevationGen, DEFAULT_TREE_CONFIG),
+  ) =>
+    new TreeGenerator(
+      worldSeed,
+      biomeGen,
+      elevationGen,
+      DEFAULT_TREE_CONFIG,
+      Biome.Grass,
+      DEFAULT_GRASS_TREE_VARIANTS
+    ),
 };
 
 export const DESERT_VEGETATION_CONFIG: BiomeVegetationConfig = {
@@ -207,15 +220,63 @@ export const DESERT_VEGETATION_CONFIG: BiomeVegetationConfig = {
     ),
 };
 
+export const SNOW_VEGETATION_CONFIG: BiomeVegetationConfig = {
+  biome: Biome.Snow,
+  id: 'snow-trees',
+  blocksMovement: (variantId: number) => variantId !== 0,
+  getSpriteSpec: (assets: TerrainAssets, variantId: number, highlighted = false) => {
+    // Ready to populate automatically once snow-biome tree sprites are added
+    const image = getTreeSprite(
+      assets,
+      'tree1',
+      Biome.Snow,
+      variantId as TreeType,
+      highlighted
+    );
+    if (!image) return null;
+    if (highlighted) {
+      return {
+        image,
+        width: TREE_HIGHLIGHTED_WIDTH,
+        height: TREE_HIGHLIGHTED_HEIGHT,
+        anchorX: GRASS_TREE_ANCHOR_X + TREE_HIGHLIGHT_BORDER_PX,
+        anchorY: GRASS_TREE_ANCHOR_Y + TREE_HIGHLIGHT_BORDER_PX,
+        blocksMovement: true,
+      };
+    }
+    return {
+      image,
+      width: TREE_WIDTH,
+      height: TREE_HEIGHT,
+      anchorX: GRASS_TREE_ANCHOR_X,
+      anchorY: GRASS_TREE_ANCHOR_Y,
+      blocksMovement: true,
+    };
+  },
+  createGenerator: (
+    worldSeed: number,
+    biomeGen: BiomeGenerator,
+    elevationGen: ElevationGenerator
+  ) =>
+    new TreeGenerator(
+      worldSeed,
+      biomeGen,
+      elevationGen,
+      DEFAULT_TREE_CONFIG,
+      Biome.Snow,
+      SNOW_TREE_VARIANTS
+    ),
+};
+
 /**
  * Default world vegetation registry:
- * - Grass: existing Green/Yellow/Red trees with original density, spacing, and color rules.
+ * - Grass: shared dynamic grove vegetation (85% Green, 10% Yellow, 5% Red).
+ * - Snow: shared dynamic grove vegetation wired to empty snow-tree asset list ([]).
  * - Desert: dedicated multi-layer regional cactus vegetation (100% cactus weighted variant).
- * - Snow: no vegetation registered.
- * - Stone: no vegetation registered.
  */
 export const DEFAULT_VEGETATION_REGISTRY = new VegetationRegistry()
   .register(GRASS_VEGETATION_CONFIG)
+  .register(SNOW_VEGETATION_CONFIG)
   .register(DESERT_VEGETATION_CONFIG);
 
 /**
@@ -251,16 +312,18 @@ export class BiomeVegetationCoordinator {
   generateChunkVegetation(
     chunkX: number,
     chunkY: number,
-    chunkBiomes: Uint8Array
+    chunkBiomes: Uint8Array,
+    chunkElevations?: Int8Array
   ): Uint8Array {
     const result = new Uint8Array(CHUNK_SIZE * CHUNK_SIZE);
     if (this.generators.size === 0) {
       return result;
     }
 
-    // Track which registered biomes actually appear in this chunk
+    // Track which registered biomes appear on dry land (z >= 0) in this chunk
     const presentRegistered = new Set<Biome>();
     for (let i = 0; i < chunkBiomes.length; i++) {
+      if (chunkElevations && chunkElevations[i] < 0) continue;
       const b = chunkBiomes[i] as Biome;
       if (this.generators.has(b)) {
         presentRegistered.add(b);
@@ -280,6 +343,7 @@ export class BiomeVegetationCoordinator {
         chunkBiomes
       );
       for (let i = 0; i < result.length; i++) {
+        if (chunkElevations && chunkElevations[i] < 0) continue;
         if (chunkBiomes[i] === biome && biomeVeg[i] !== 0) {
           result[i] = biomeVeg[i];
         }

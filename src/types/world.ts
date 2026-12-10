@@ -11,11 +11,15 @@ export const TREE_HEIGHT = 43;
 export const DESERT_CACTUS_WIDTH = 32;
 export const DESERT_CACTUS_HEIGHT = 36;
 
+export const SEA_LEVEL = 0;
+export const WATER_SURFACE_Y_OFFSET = 5;
+export const MIN_ELEVATION = -6;
+export const MAX_ELEVATION = 6;
+
 export enum Biome {
   Grass = 0,
   Snow = 1,
   Desert = 2,
-  Stone = 3,
 }
 
 export type WorldGenVersion = 1 | 2;
@@ -35,7 +39,7 @@ export enum DesertVegetationType {
   Cactus = 1,
 }
 
-export type Elevation = 0 | 1 | 2;
+export type Elevation = number;
 
 export enum Direction8 {
   N = 0,
@@ -74,7 +78,7 @@ export interface ChunkData {
   chunkX: number;
   chunkY: number;
   biomes: Uint8Array;
-  elevations: Uint8Array;
+  elevations: Int8Array;
   trees: Uint8Array;
   lastAccessedFrame: number;
 }

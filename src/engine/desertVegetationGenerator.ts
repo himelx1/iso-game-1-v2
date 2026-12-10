@@ -4,6 +4,8 @@ import {
   DESERT_CACTUS_HEIGHT,
   DESERT_CACTUS_WIDTH,
   DesertVegetationType,
+  MAX_ELEVATION,
+  SEA_LEVEL,
 } from '../types/world';
 import { TreeColorId, TreeModelId } from './assets';
 import { BiomeGenerator } from './biomeGenerator';
@@ -82,19 +84,19 @@ export const DEFAULT_DESERT_VEGETATION_CONFIG: DesertVegetationConfig = {
   regionalPersistence: 0.48,
   regionalWarpFrequency: 0.0019,
   regionalWarpStrength: 54,
-  pocketFrequency: 0.0125,
-  pocketWarpFrequency: 0.0068,
-  pocketWarpStrength: 20,
+  pocketFrequency: 0.014,
+  pocketWarpFrequency: 0.0072,
+  pocketWarpStrength: 18,
   transitionFrequency: 0.029,
-  barrenCutoff: 0.48,
-  sparseUpperCutoff: 0.565,
-  moderateThreshold: 0.645,
-  sparseMinProb: 0.00035,
-  sparseMaxProb: 0.0011,
-  moderateMinProb: 0.038,
-  moderateMaxProb: 0.05,
-  minSpacingRadius: 10.2,
-  maxSpacingRadius: 15.0,
+  barrenCutoff: 0.39,
+  sparseUpperCutoff: 0.50,
+  moderateThreshold: 0.50,
+  sparseMinProb: 0.02,
+  sparseMaxProb: 0.09,
+  moderateMinProb: 0.12,
+  moderateMaxProb: 0.12,
+  minSpacingRadius: 6.0,
+  maxSpacingRadius: 7.0,
 };
 
 // Independent stream salts strictly isolated from Grass TreeGenerator salts
@@ -121,11 +123,13 @@ function smoothstep(t: number): number {
 
 /**
  * Dedicated deterministic multi-layer Desert vegetation generator.
- * Runs strictly on tiles whose final resolved biome is Desert:
- * - Layer 1: Low-frequency domain-warped fBm creating wide barren/open sand stretches (~100-150+ tiles)
- * - Layer 2: Medium pocket noise creating sparse (~20-50 tile gaps) and moderate (~4-5% base chance) zones
- * - Layer 3: Transition pocket detail blending naturally between sparse and moderate areas
- * - Hard 10-to-15 tile minimum spacing enforced seamlessly across chunk boundaries via 3-pass Matern thinning
+ * Runs strictly on resolved Desert land tiles (groundHeight >= 0):
+ * - Preserves natural open sand expanses & clearings (zoneScore < 0.39 -> 0% spawn)
+ * - Transition zones smoothly blend sparse scatter (2-9% chance) into cactus pockets
+ * - Cactus pockets have a reliable 12% candidate spawn chance
+ * - Enforces a strict 6-tile minimum spacing (within 5-7 tile range) seamlessly across
+ *   chunk boundaries via a fast 3-pass Matern spatial grid check
+ * - Guarantees 1-tile walkable paths are never blocked
  */
 export class DesertVegetationGenerator {
   readonly worldSeed: number;
@@ -256,8 +260,8 @@ export class DesertVegetationGenerator {
   }
 
   /**
-   * Evaluates combined multi-layer density zone, spawn probability, and local
-   * minimum spacing radius (always strictly within [10.2, 15] tiles).
+   * Evaluates combined multi-layer density zone, spawn probability (12% in pockets),
+   * and minimum spacing radius (6-7 tiles, strictly >= 6.0).
    */
   evaluateZone(
     worldX: number,
@@ -271,12 +275,8 @@ export class DesertVegetationGenerator {
     const pocket = this.samplePocketNoise(worldX, worldY);
     const transition = this.sampleTransitionNoise(worldX, worldY);
 
-    // Combine macro barren/vegetated belt with pocket & transition pockets
-    const zoneScore = clamp(
-      regional * 0.66 + pocket * 0.24 + transition * 0.1,
-      0,
-      1
-    );
+    const rawScore = regional * 0.60 + pocket * 0.28 + transition * 0.12;
+    const zoneScore = clamp((rawScore - 0.5) * 2.1 + 0.5, 0, 1);
 
     if (zoneScore < this.config.barrenCutoff) {
       return {
@@ -296,7 +296,9 @@ export class DesertVegetationGenerator {
         probability:
           this.config.sparseMinProb +
           (this.config.sparseMaxProb - this.config.sparseMinProb) * t,
-        exclusionRadius: this.config.maxSpacingRadius - t * 1.2,
+        exclusionRadius:
+          this.config.maxSpacingRadius -
+          t * (this.config.maxSpacingRadius - this.config.minSpacingRadius),
       };
     }
 
@@ -309,31 +311,95 @@ export class DesertVegetationGenerator {
         zone: 'transition',
         probability:
           this.config.sparseMaxProb +
-          (this.config.moderateMinProb - this.config.sparseMaxProb) * (t * t),
-        exclusionRadius: 13.8 - t * 2.3,
+          (this.config.moderateMinProb - this.config.sparseMaxProb) * t,
+        exclusionRadius:
+          this.config.maxSpacingRadius -
+          t * (this.config.maxSpacingRadius - this.config.minSpacingRadius),
       };
     }
 
-    const t = smoothstep((zoneScore - this.config.moderateThreshold) / 0.14);
+    const t = smoothstep((zoneScore - this.config.moderateThreshold) / 0.25);
     return {
       zone: 'moderate',
       probability:
         this.config.moderateMinProb +
         (this.config.moderateMaxProb - this.config.moderateMinProb) * t,
-      exclusionRadius:
-        11.5 - t * (11.5 - this.config.minSpacingRadius),
+      exclusionRadius: this.config.minSpacingRadius,
     };
   }
 
   /**
-   * Checks strict final tile type: Desert tiles only (never Grass, Stone, or Snow).
+   * Checks strict flat non-water desert elevation and guarantees 1-tile walkable
+   * paths are never pinched or disconnected:
+   * - groundHeight >= SEA_LEVEL (never water)
+   * - All 4 cardinal neighbors share the exact same elevation z
+   * - At most 1 diagonal neighbor has |nz - z| > 1 so surrounding 8-neighbor ring stays connected
    */
+  isFlatDesertElevation(worldX: number, worldY: number): boolean {
+    const z = this.elevationGen.getElevationAt(worldX, worldY);
+    if (z < SEA_LEVEL || z > MAX_ELEVATION) return false;
+    if (
+      this.elevationGen.getElevationAt(worldX, worldY - 1) !== z ||
+      this.elevationGen.getElevationAt(worldX, worldY + 1) !== z ||
+      this.elevationGen.getElevationAt(worldX - 1, worldY) !== z ||
+      this.elevationGen.getElevationAt(worldX + 1, worldY) !== z
+    ) {
+      return false;
+    }
+
+    let blockedDiagonals = 0;
+    if (Math.abs(this.elevationGen.getElevationAt(worldX - 1, worldY - 1) - z) > 1) {
+      blockedDiagonals++;
+    }
+    if (Math.abs(this.elevationGen.getElevationAt(worldX + 1, worldY - 1) - z) > 1) {
+      blockedDiagonals++;
+    }
+    if (Math.abs(this.elevationGen.getElevationAt(worldX - 1, worldY + 1) - z) > 1) {
+      blockedDiagonals++;
+    }
+    if (Math.abs(this.elevationGen.getElevationAt(worldX + 1, worldY + 1) - z) > 1) {
+      blockedDiagonals++;
+    }
+
+    return blockedDiagonals <= 1;
+  }
+
+  private isFlatDesertInGrid(
+    gx: number,
+    gy: number,
+    gridSize: number,
+    elevGrid: Int8Array
+  ): boolean {
+    if (gx <= 0 || gx >= gridSize - 1 || gy <= 0 || gy >= gridSize - 1) {
+      return false;
+    }
+    const idx = gy * gridSize + gx;
+    const z = elevGrid[idx];
+    if (z < SEA_LEVEL || z > MAX_ELEVATION) return false;
+
+    if (
+      elevGrid[idx - gridSize] !== z ||
+      elevGrid[idx + gridSize] !== z ||
+      elevGrid[idx - 1] !== z ||
+      elevGrid[idx + 1] !== z
+    ) {
+      return false;
+    }
+
+    let blockedDiagonals = 0;
+    if (Math.abs(elevGrid[idx - gridSize - 1] - z) > 1) blockedDiagonals++;
+    if (Math.abs(elevGrid[idx - gridSize + 1] - z) > 1) blockedDiagonals++;
+    if (Math.abs(elevGrid[idx + gridSize - 1] - z) > 1) blockedDiagonals++;
+    if (Math.abs(elevGrid[idx + gridSize + 1] - z) > 1) blockedDiagonals++;
+
+    return blockedDiagonals <= 1;
+  }
+
   isSuitableDesertTile(worldX: number, worldY: number): boolean {
     if (this.biomeGen.getBiomeAt(worldX, worldY) !== Biome.Desert) {
       return false;
     }
-    const z = this.elevationGen.getElevationAt(worldX, worldY);
-    return z >= 0 && z <= 2;
+    return this.isFlatDesertElevation(worldX, worldY);
   }
 
   /**
@@ -365,8 +431,9 @@ export class DesertVegetationGenerator {
     worldY: number,
     knownBiome?: Biome
   ): { candidate: boolean; radius: number; priority: number } {
+    const maxProb = Math.max(this.config.moderateMaxProb, this.config.sparseMaxProb);
     const rVal = hashCoords01(this.worldSeed, worldX, worldY, DESERT_PLACEMENT_SALT);
-    if (rVal >= this.config.moderateMaxProb) {
+    if (rVal >= maxProb) {
       return {
         candidate: false,
         radius: this.config.maxSpacingRadius,
@@ -378,7 +445,7 @@ export class DesertVegetationGenerator {
       knownBiome !== undefined
         ? knownBiome === Biome.Desert
         : this.biomeGen.getBiomeAt(worldX, worldY) === Biome.Desert;
-    if (!isDesert) {
+    if (!isDesert || !this.isFlatDesertElevation(worldX, worldY)) {
       return {
         candidate: false,
         radius: this.config.maxSpacingRadius,
@@ -417,17 +484,17 @@ export class DesertVegetationGenerator {
 
   /**
    * Generates a 32x32 Uint8Array of DesertVegetationType IDs for chunk (chunkX, chunkY),
-   * using a 3-hop halo of 45 tiles (3 * maxSpacingRadius) for seamless cross-chunk
-   * enforcement of the 10-15 tile minimum spacing rule.
+   * using a 3-hop spatial grid halo (21 tiles = 3 * maxSpacingRadius) for fast,
+   * seamless cross-chunk enforcement of the 6-tile minimum spacing rule.
    */
   generateChunkVegetation(
     chunkX: number,
     chunkY: number,
     chunkBiomes?: Uint8Array
   ): Uint8Array {
-    const rMaxCeil = this.spacingHalo; // 15
-    const totalHalo = rMaxCeil * 3; // 45-tile exact finite horizon for 3 passes
-    const candSize = CHUNK_SIZE + totalHalo * 2; // 122x122
+    const rMaxCeil = this.spacingHalo; // 7
+    const totalHalo = rMaxCeil * 3; // 21
+    const candSize = CHUNK_SIZE + totalHalo * 2; // 74x74
     const candCount = candSize * candSize;
 
     const originX = chunkX * CHUNK_SIZE;
@@ -435,14 +502,33 @@ export class DesertVegetationGenerator {
     const haloOriginX = originX - totalHalo;
     const haloOriginY = originY - totalHalo;
 
+    const elevGridSize = candSize + 2;
+    const haloElev = new Int8Array(elevGridSize * elevGridSize);
+    this.elevationGen.fillElevationGrid(
+      haloOriginX - 1,
+      haloOriginY - 1,
+      elevGridSize,
+      elevGridSize,
+      haloElev
+    );
+
+    const haloBiomes = new Uint8Array(candCount);
+    this.biomeGen.fillBiomeGrid(
+      haloOriginX,
+      haloOriginY,
+      candSize,
+      candSize,
+      haloBiomes
+    );
+
     // candState: 0 = empty/rejected, 1 = active candidate, 2 = accepted cactus
     const candState = new Uint8Array(candCount);
     const radii = new Float32Array(candCount);
     const priorities = new Uint32Array(candCount);
     const activeIndices: number[] = [];
 
-    // Step 1: Pre-filter with cheap coordinate hash before querying biome/noise
-    const maxProb = this.config.moderateMaxProb;
+    // Step 1: Fast pre-filter with coordinate hash before zone noise evaluation
+    const maxProb = Math.max(this.config.moderateMaxProb, this.config.sparseMaxProb);
     for (let cy = 0; cy < candSize; cy++) {
       const wy = haloOriginY + cy;
       const ly = cy - totalHalo;
@@ -452,26 +538,23 @@ export class DesertVegetationGenerator {
         const rVal = hashCoords01(this.worldSeed, wx, wy, DESERT_PLACEMENT_SALT);
         if (rVal >= maxProb) continue;
 
+        const idx = rowOffset + cx;
         const lx = cx - totalHalo;
-        const knownBiome =
+        const isDesert =
           chunkBiomes &&
           lx >= 0 &&
           lx < CHUNK_SIZE &&
           ly >= 0 &&
           ly < CHUNK_SIZE
-            ? (chunkBiomes[ly * CHUNK_SIZE + lx] as Biome)
-            : undefined;
+            ? chunkBiomes[ly * CHUNK_SIZE + lx] === Biome.Desert
+            : haloBiomes[idx] === Biome.Desert;
 
-        const isDesert =
-          knownBiome !== undefined
-            ? knownBiome === Biome.Desert
-            : this.biomeGen.getBiomeAt(wx, wy) === Biome.Desert;
         if (!isDesert) continue;
+        if (!this.isFlatDesertInGrid(cx + 1, cy + 1, elevGridSize, haloElev)) continue;
 
         const { probability, exclusionRadius } = this.evaluateZone(wx, wy);
         if (probability <= 0 || rVal >= probability) continue;
 
-        const idx = rowOffset + cx;
         candState[idx] = 1;
         radii[idx] = exclusionRadius;
         priorities[idx] = hashCoords32(this.worldSeed, wx, wy, DESERT_PRIORITY_SALT);
@@ -479,8 +562,8 @@ export class DesertVegetationGenerator {
       }
     }
 
-    // Step 2: 2-pass iterated Matern type-II thinning (exact 3-hop = 45-tile finite horizon)
-    for (let pass = 0; pass < 2 && activeIndices.length > 0; pass++) {
+    // Step 2: 3-pass iterated Matern type-II thinning with fast spatial grid neighbor lookup
+    for (let pass = 0; pass < 3 && activeIndices.length > 0; pass++) {
       const acceptedInPass: number[] = [];
 
       for (let i = 0; i < activeIndices.length; i++) {
@@ -605,7 +688,7 @@ export class DesertVegetationGenerator {
 
   /**
    * Exact point query matching generateChunkVegetation by running the identical
-   * 2-pass Matern resolution over the minimal 45-tile finite horizon around (worldX, worldY).
+   * 3-pass Matern resolution over the minimal 21-tile finite horizon around (worldX, worldY).
    */
   getVegetationAt(worldX: number, worldY: number): number {
     const center = this.evaluateCandidate(worldX, worldY);
@@ -613,9 +696,9 @@ export class DesertVegetationGenerator {
       return DesertVegetationType.None;
     }
 
-    const rMaxCeil = this.spacingHalo; // 15
-    const totalHalo = rMaxCeil * 3; // 45
-    const gridSize = totalHalo * 2 + 1; // 91
+    const rMaxCeil = this.spacingHalo; // 7
+    const totalHalo = rMaxCeil * 3; // 21
+    const gridSize = totalHalo * 2 + 1; // 43
     const gridCount = gridSize * gridSize;
 
     const haloOriginX = worldX - totalHalo;
@@ -643,7 +726,7 @@ export class DesertVegetationGenerator {
 
     const centerIdx = totalHalo * gridSize + totalHalo;
 
-    for (let pass = 0; pass < 2 && activeIndices.length > 0; pass++) {
+    for (let pass = 0; pass < 3 && activeIndices.length > 0; pass++) {
       const acceptedInPass: number[] = [];
 
       for (let i = 0; i < activeIndices.length; i++) {

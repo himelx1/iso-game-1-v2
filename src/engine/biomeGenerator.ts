@@ -1,44 +1,47 @@
 import {
   Biome,
   CURRENT_WORLD_GEN_VERSION,
+  Elevation,
+  SEA_LEVEL,
   WorldGenVersion,
 } from '../types/world';
+import { ElevationGenerator } from './elevationGenerator';
 import { sampleFbmNormalized, SimplexNoise2D } from './noise';
 import { createPrng, deriveStreamSeed, hashCoords01 } from './seed';
 
 export interface BiomeThresholds {
-  /** Cold threshold below which snow forms (temperature < snowThreshold). */
-  snowThreshold: number;
-  /** Moisture threshold above which warm regions become grass instead of desert. */
-  grassMoistureThreshold: number;
-  /** Rocky threshold above which connected stone formations emerge. */
-  stoneRockinessThreshold: number;
+  /** Cold threshold below which snow forms (temperature < snowTempThreshold). */
+  snowTempThreshold: number;
+  /** Hot temperature threshold above which desert forms on 0 <= z <= 3 (temperature > desertTempThreshold). */
+  desertTempThreshold: number;
+  /** Minimum temperature inside Normal Grass required to allow small desert sub-patches. */
+  desertPatchMinTemp: number;
+  /** Max temperature at which high peaks (z >= 5) can form snow inside temperate grass. */
+  temperatePeakSnowMaxTemp: number;
 }
 
 export const DEFAULT_BIOME_THRESHOLDS: BiomeThresholds = {
-  snowThreshold: 0.37,
-  grassMoistureThreshold: 0.47,
-  stoneRockinessThreshold: 0.65,
+  snowTempThreshold: 0.30,
+  desertTempThreshold: 0.68,
+  desertPatchMinTemp: 0.52,
+  temperatePeakSnowMaxTemp: 0.60,
 };
 
-// Bounded spatial cell parameters for deterministic organic sub-patches.
+// Bounded spatial cell parameters for deterministic organic sub-patches (5-25 tiles).
 // Anchor stays in [6, 15] and max reach is 6, so every cluster stays strictly
 // within its 22x22 cell ([0, 21]) and can freely straddle 32x32 chunk borders
 // without colliding with clusters from neighboring cells.
 const PATCH_CELL_SIZE = 22;
 const PATCH_ANCHOR_MARGIN = 6;
 const PATCH_MAX_REACH = 6;
-const PATCH_SPAWN_CHANCE = 0.58;
-const GRASS_POCKET_MIN = 5;
-const GRASS_POCKET_MAX = 30;
-const DESERT_POCKET_MIN = 5;
-const DESERT_POCKET_MAX = 25;
+const PATCH_SPAWN_CHANCE = 0.40;
+const SUB_PATCH_MIN = 5;
+const SUB_PATCH_MAX = 25;
 const PATCH_CACHE_LIMIT = 1024;
 
 const PATCH_ANCHOR_X_SALT = 0x41c64e6d;
 const PATCH_ANCHOR_Y_SALT = 0x3039a1b7;
 const PATCH_SPAWN_SALT = 0x5d2e9c13;
-const PATCH_BIOME_SALT = 0x6f8b3d41;
 const PATCH_SIZE_SALT = 0x7a9c5e29;
 const PATCH_GROWTH_SALT = 0x8b1d7f35;
 
@@ -47,6 +50,17 @@ const PATCH_ORTHO_DIRS: ReadonlyArray<readonly [number, number]> = [
   [-1, 0],
   [0, 1],
   [0, -1],
+];
+
+const ALL_NEIGHBOR_DIRS: ReadonlyArray<readonly [number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+  [1, 1],
+  [1, -1],
+  [-1, 1],
+  [-1, -1],
 ];
 
 interface PatchCellData {
@@ -64,6 +78,10 @@ interface WarpedNoiseField {
   frequency: number;
   warpFrequency: number;
   warpStrength: number;
+}
+
+function clamp01(val: number): number {
+  return val < 0 ? 0 : val > 1 ? 1 : val;
 }
 
 function createWarpedField(
@@ -92,7 +110,8 @@ function createWarpedField(
 function sampleWarpedField(
   field: WarpedNoiseField,
   worldX: number,
-  worldY: number
+  worldY: number,
+  contrast = 1.65
 ): number {
   const sx = worldX + field.offsetX;
   const sy = worldY + field.offsetY;
@@ -103,66 +122,57 @@ function sampleWarpedField(
     field.warpY.sample(sx * field.warpFrequency, sy * field.warpFrequency) *
     field.warpStrength;
 
-  return sampleFbmNormalized(field.primary, sx + dx, sy + dy, {
+  const raw = sampleFbmNormalized(field.primary, sx + dx, sy + dy, {
     octaves: 2,
     frequency: field.frequency,
     lacunarity: 2.0,
     persistence: 0.22,
   });
+
+  return clamp01((raw - 0.5) * contrast + 0.5);
 }
 
 /**
- * Independent deterministic biome generator.
- * - worldGenVersion = 1: Legacy 2-biome (Grass, Snow) generator preserved for older saved worlds.
- * - worldGenVersion = 2: 4-biome (Grass, Snow, Desert, Stone) generator using three large-scale
- *   domain-warped Simplex noise fields (temperature, moisture, and rocky formation) plus
- *   seeded organic sub-patch pockets inside Grass and Desert territories.
+ * Layer 2: Deterministic 3-Land-Biome Generator (Grass, Snow, Desert) at 500-800 tile scale.
+ * - Snow: temperature < 0.30, OR high peaks (groundHeight >= 5) inside temperate zones.
+ * - Normal Grass: 0.30 <= temperature <= 0.68 buffer territory (always separates Snow and Desert).
+ * - Desert: temperature > 0.68 on 0 <= groundHeight <= 3.
+ * - Organic sub-patches (5-25 tiles) on flat lowlands (0 <= groundHeight <= 1):
+ *   Grass -> Desert only when temperature > 0.52 (never near Snow);
+ *   Desert -> Grass oases; Snow stays 100% pure; water tiles (groundHeight < 0) stay clear.
  */
 export class BiomeGenerator {
   readonly worldSeed: number;
   readonly worldGenVersion: WorldGenVersion;
   readonly thresholds: BiomeThresholds;
 
-  // Legacy v1 field (preserved identically for v1 saved worlds)
-  private readonly legacyField: WarpedNoiseField;
-
-  // v2 4-biome climate + rocky formation fields
   private readonly temperatureField: WarpedNoiseField;
   private readonly moistureField: WarpedNoiseField;
-  private readonly rockinessField: WarpedNoiseField;
+  private readonly elevationGen: ElevationGenerator;
 
-  // Deterministic bounded cache for computed 22x22 sub-patch cells
   private readonly patchCellCache = new Map<string, PatchCellData | null>();
 
   constructor(
     worldSeed: number,
     worldGenVersion: WorldGenVersion = CURRENT_WORLD_GEN_VERSION,
-    thresholds: BiomeThresholds = DEFAULT_BIOME_THRESHOLDS
+    thresholds: BiomeThresholds = DEFAULT_BIOME_THRESHOLDS,
+    elevationGen?: ElevationGenerator
   ) {
     this.worldSeed = worldSeed;
     this.worldGenVersion = worldGenVersion;
     this.thresholds = thresholds;
+    this.elevationGen = elevationGen ?? new ElevationGenerator(worldSeed);
 
-    this.legacyField = createWarpedField(
-      worldSeed,
-      0x11a3b7c1,
-      0x29f4d8e3,
-      0x47c2a195,
-      0x55d19e03,
-      0.0022,
-      0.0018,
-      26
-    );
-
+    // Low regional frequency (~0.00062) yields 500-800 tile climate territories
     this.temperatureField = createWarpedField(
       worldSeed,
       0x11a3b7c1,
       0x29f4d8e3,
       0x47c2a195,
       0x55d19e03,
-      0.0032,
-      0.0022,
-      24
+      0.00062,
+      0.00040,
+      78
     );
 
     this.moistureField = createWarpedField(
@@ -171,64 +181,58 @@ export class BiomeGenerator {
       0x61b2c4d9,
       0x79e1a3b5,
       0x91f3b7c5,
-      0.0034,
-      0.0022,
-      24
+      0.0012,
+      0.0008,
+      40
     );
-
-    this.rockinessField = createWarpedField(
-      worldSeed,
-      0x55e7f1a9,
-      0x83d4e5f7,
-      0x9b12c3d5,
-      0xb7e9a1c3,
-      0.0036,
-      0.0022,
-      24
-    );
-  }
-
-  /**
-   * Samples the continuous legacy biome field in [0, 1] at global tile coordinates.
-   */
-  sampleField(worldX: number, worldY: number): number {
-    return sampleWarpedField(this.legacyField, worldX, worldY);
   }
 
   sampleTemperature(worldX: number, worldY: number): number {
-    return sampleWarpedField(this.temperatureField, worldX, worldY);
+    return sampleWarpedField(this.temperatureField, worldX, worldY, 1.62);
   }
 
   sampleMoisture(worldX: number, worldY: number): number {
-    return sampleWarpedField(this.moistureField, worldX, worldY);
+    return sampleWarpedField(this.moistureField, worldX, worldY, 1.65);
   }
 
-  sampleRockiness(worldX: number, worldY: number): number {
-    return sampleWarpedField(this.rockinessField, worldX, worldY);
-  }
-
-  private rawTerritoryAt(worldX: number, worldY: number): Biome {
-    if (this.worldGenVersion === 1) {
-      return this.sampleField(worldX, worldY) >= 0.5 ? Biome.Snow : Biome.Grass;
+  private classifyLandBiome(
+    z: Elevation,
+    temperature: number,
+    _moisture: number
+  ): Biome {
+    if (z < SEA_LEVEL) {
+      return Biome.Grass;
     }
 
-    // Rocky formations form connected stone regions across the landscape
-    const rockiness = this.sampleRockiness(worldX, worldY);
-    if (rockiness >= this.thresholds.stoneRockinessThreshold) {
-      return Biome.Stone;
-    }
-
-    // Cold climate regions produce snow
-    const temperature = this.sampleTemperature(worldX, worldY);
-    if (temperature < this.thresholds.snowThreshold) {
+    // 1. Snow Biome: cold regions (temp < 0.30) OR high peaks (z >= 5) inside temperate zones
+    if (
+      temperature < this.thresholds.snowTempThreshold ||
+      (z >= 5 && temperature <= this.thresholds.temperatePeakSnowMaxTemp)
+    ) {
       return Biome.Snow;
     }
 
-    // Warm regions split by moisture between grass (moist) and desert (dry)
+    // 2. Desert Biome: hot/arid regions (temp > 0.68) on 0 <= z <= 3
+    if (
+      z >= 0 &&
+      z <= 3 &&
+      temperature > this.thresholds.desertTempThreshold
+    ) {
+      return Biome.Desert;
+    }
+
+    // 3. Normal Grass Biome: temperate buffer (0.30 <= temp <= 0.68) and hot high ridges (z >= 4)
+    return Biome.Grass;
+  }
+
+  private rawTerritoryAt(worldX: number, worldY: number): Biome {
+    const z = this.elevationGen.getElevationAt(worldX, worldY);
+    if (z < SEA_LEVEL) {
+      return Biome.Grass;
+    }
+    const temperature = this.sampleTemperature(worldX, worldY);
     const moisture = this.sampleMoisture(worldX, worldY);
-    return moisture < this.thresholds.grassMoistureThreshold
-      ? Biome.Desert
-      : Biome.Grass;
+    return this.classifyLandBiome(z, temperature, moisture);
   }
 
   private resolveSmoothedBiome(
@@ -238,25 +242,40 @@ export class BiomeGenerator {
     w: Biome,
     e: Biome
   ): Biome {
-    if (center === n || center === s || center === w || center === e) {
-      return center;
+    let resolved = center;
+    if (center !== n && center !== s && center !== w && center !== e) {
+      if (n === s || n === w || n === e) resolved = n;
+      else if (s === w || s === e) resolved = s;
+      else if (w === e) resolved = w;
+      else resolved = n;
     }
-    // Isolated 1-tile speck: adopt majority orthogonal neighbor deterministically
-    if (n === s || n === w || n === e) return n;
-    if (s === w || s === e) return s;
-    if (w === e) return w;
-    return n;
+
+    // Hard climate buffer guardrail: Snow and Desert can never be cardinally adjacent
+    if (
+      resolved === Biome.Desert &&
+      (n === Biome.Snow || s === Biome.Snow || w === Biome.Snow || e === Biome.Snow)
+    ) {
+      return Biome.Grass;
+    }
+    if (
+      resolved === Biome.Snow &&
+      (n === Biome.Desert || s === Biome.Desert || w === Biome.Desert || e === Biome.Desert)
+    ) {
+      return Biome.Grass;
+    }
+
+    return resolved;
   }
 
   /**
    * Returns the main smoothed biome territory at global coordinates (before sub-patches).
    */
   getTerritoryAt(worldX: number, worldY: number): Biome {
-    const center = this.rawTerritoryAt(worldX, worldY);
-    if (this.worldGenVersion === 1) {
-      return center;
+    const z = this.elevationGen.getElevationAt(worldX, worldY);
+    if (z < SEA_LEVEL) {
+      return Biome.Grass;
     }
-
+    const center = this.rawTerritoryAt(worldX, worldY);
     const n = this.rawTerritoryAt(worldX, worldY - 1);
     const s = this.rawTerritoryAt(worldX, worldY + 1);
     const w = this.rawTerritoryAt(worldX - 1, worldY);
@@ -264,11 +283,21 @@ export class BiomeGenerator {
     return this.resolveSmoothedBiome(center, n, s, w, e);
   }
 
+  private isNearSnowTerritory(worldX: number, worldY: number): boolean {
+    for (const [dx, dy] of ALL_NEIGHBOR_DIRS) {
+      if (this.getTerritoryAt(worldX + dx, worldY + dy) === Biome.Snow) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Generates or retrieves the deterministic organic sub-patch cluster for a 22x22 cell.
-   * - Inside Grass territory: Desert or Stone pockets (5..30 tiles), never Snow.
-   * - Inside Desert territory: Grass or Stone pockets (5..25 tiles), never Snow.
-   * - Inside Snow or Stone territory: never generates sub-patches.
+   * - Inside Grass territory: occasional Desert pockets (5-25 tiles) strictly where temp > 0.52 and never adjacent to Snow.
+   * - Inside Desert territory: occasional Grass oases (5-25 tiles) on flat lowlands (0 <= z <= 1).
+   * - Inside Snow territory: 100% Snow (never generates sub-patches).
+   * - Never touches submerged tiles (z < 0).
    */
   private getPatchForCell(cellX: number, cellY: number): PatchCellData | null {
     const key = `${cellX},${cellY}`;
@@ -292,33 +321,29 @@ export class BiomeGenerator {
         hashCoords01(this.worldSeed, cellX, cellY, PATCH_ANCHOR_Y_SALT) * span
       );
 
-    const anchorTerritory = this.getTerritoryAt(ax, ay);
+    const az = this.elevationGen.getElevationAt(ax, ay);
+    const anchorTerritory =
+      az >= SEA_LEVEL && az <= 1 ? this.getTerritoryAt(ax, ay) : Biome.Snow;
+
+    const anchorTempAllowed =
+      anchorTerritory === Biome.Desert ||
+      (anchorTerritory === Biome.Grass &&
+        this.sampleTemperature(ax, ay) > this.thresholds.desertPatchMinTemp &&
+        !this.isNearSnowTerritory(ax, ay));
+
     let result: PatchCellData | null = null;
 
     if (
+      az >= SEA_LEVEL &&
+      az <= 1 &&
+      anchorTempAllowed &&
       (anchorTerritory === Biome.Grass || anchorTerritory === Biome.Desert) &&
       hashCoords01(this.worldSeed, cellX, cellY, PATCH_SPAWN_SALT) <
         PATCH_SPAWN_CHANCE
     ) {
-      const biomeRoll = hashCoords01(
-        this.worldSeed,
-        cellX,
-        cellY,
-        PATCH_BIOME_SALT
-      );
       const patchBiome =
-        anchorTerritory === Biome.Grass
-          ? biomeRoll < 0.5
-            ? Biome.Desert
-            : Biome.Stone
-          : biomeRoll < 0.5
-          ? Biome.Grass
-          : Biome.Stone;
+        anchorTerritory === Biome.Grass ? Biome.Desert : Biome.Grass;
 
-      const minSize =
-        anchorTerritory === Biome.Grass ? GRASS_POCKET_MIN : DESERT_POCKET_MIN;
-      const maxSize =
-        anchorTerritory === Biome.Grass ? GRASS_POCKET_MAX : DESERT_POCKET_MAX;
       const sizeRoll = hashCoords01(
         this.worldSeed,
         cellX,
@@ -326,15 +351,15 @@ export class BiomeGenerator {
         PATCH_SIZE_SALT
       );
       const targetSize =
-        minSize + Math.floor(sizeRoll * (maxSize - minSize + 1));
+        SUB_PATCH_MIN +
+        Math.floor(sizeRoll * (SUB_PATCH_MAX - SUB_PATCH_MIN + 1));
 
-      // Seeded organic 4-connected cluster growth strictly inside [ax-6..ax+6, ay-6..ay+6]
-      // and strictly confined to matching territory tiles
       const visited = new Set<number>();
       const localTileIndices = new Set<number>();
       const frontier: Array<{ wx: number; wy: number; score: number }> = [];
 
-      const startLocalIdx = (ay - cellOriginY) * PATCH_CELL_SIZE + (ax - cellOriginX);
+      const startLocalIdx =
+        (ay - cellOriginY) * PATCH_CELL_SIZE + (ax - cellOriginX);
       visited.add(startLocalIdx);
       localTileIndices.add(startLocalIdx);
 
@@ -348,11 +373,23 @@ export class BiomeGenerator {
           ) {
             continue;
           }
-          const lIdx = (ny - cellOriginY) * PATCH_CELL_SIZE + (nx - cellOriginX);
+          const lIdx =
+            (ny - cellOriginY) * PATCH_CELL_SIZE + (nx - cellOriginX);
           if (visited.has(lIdx)) continue;
           visited.add(lIdx);
 
+          const nz = this.elevationGen.getElevationAt(nx, ny);
+          if (nz < SEA_LEVEL || nz > 1) {
+            continue;
+          }
           if (this.getTerritoryAt(nx, ny) !== anchorTerritory) {
+            continue;
+          }
+          if (
+            patchBiome === Biome.Desert &&
+            (this.sampleTemperature(nx, ny) <= this.thresholds.desertPatchMinTemp ||
+              this.isNearSnowTerritory(nx, ny))
+          ) {
             continue;
           }
 
@@ -384,7 +421,7 @@ export class BiomeGenerator {
         pushNeighbors(picked.wx, picked.wy);
       }
 
-      if (localTileIndices.size >= minSize) {
+      if (localTileIndices.size >= SUB_PATCH_MIN) {
         result = {
           anchorTerritory,
           patchBiome,
@@ -404,13 +441,18 @@ export class BiomeGenerator {
   }
 
   /**
-   * Pure deterministic final tile biome lookup at global coordinates (worldX, worldY),
-   * resolving territory first and then seeded organic sub-patches.
+   * Pure deterministic final tile biome lookup at global coordinates (worldX, worldY).
+   * Returns land biome for groundHeight >= 0 (after smoothing + lowland sub-patches).
    */
   getBiomeAt(worldX: number, worldY: number): Biome {
+    const z = this.elevationGen.getElevationAt(worldX, worldY);
+    if (z < SEA_LEVEL) {
+      return Biome.Grass;
+    }
+
     const territory = this.getTerritoryAt(worldX, worldY);
     if (
-      this.worldGenVersion === 1 ||
+      z > 1 ||
       (territory !== Biome.Grass && territory !== Biome.Desert)
     ) {
       return territory;
@@ -433,6 +475,7 @@ export class BiomeGenerator {
   /**
    * Fills a width x height Uint8Array with final resolved tile biomes starting at
    * (originX, originY), producing bit-for-bit identical output to getBiomeAt().
+   * Computes a single padded elevation grid once to eliminate redundant noise math.
    */
   fillBiomeGrid(
     originX: number,
@@ -441,26 +484,35 @@ export class BiomeGenerator {
     height: number,
     out: Uint8Array
   ): void {
-    if (this.worldGenVersion === 1) {
-      for (let y = 0; y < height; y++) {
-        const wy = originY + y;
-        const rowOffset = y * width;
-        for (let x = 0; x < width; x++) {
-          out[rowOffset + x] = this.rawTerritoryAt(originX + x, wy);
-        }
-      }
-      return;
-    }
-
     const padW = width + 2;
     const padH = height + 2;
+    const elevPad = new Int8Array(padW * padH);
+    this.elevationGen.fillElevationGrid(
+      originX - 1,
+      originY - 1,
+      padW,
+      padH,
+      elevPad
+    );
+
     const raw = new Uint8Array(padW * padH);
 
     for (let py = 0; py < padH; py++) {
       const wy = originY + py - 1;
       const rowOffset = py * padW;
       for (let px = 0; px < padW; px++) {
-        raw[rowOffset + px] = this.rawTerritoryAt(originX + px - 1, wy);
+        const idx = rowOffset + px;
+        const z = elevPad[idx];
+        if (z < SEA_LEVEL) {
+          raw[idx] = Biome.Grass;
+        } else {
+          const wx = originX + px - 1;
+          raw[idx] = this.classifyLandBiome(
+            z,
+            this.sampleTemperature(wx, wy),
+            this.sampleMoisture(wx, wy)
+          );
+        }
       }
     }
 
@@ -471,13 +523,17 @@ export class BiomeGenerator {
       for (let x = 0; x < width; x++) {
         const px = x + 1;
         const rIdx = rawRow + px;
-        out[outRow + x] = this.resolveSmoothedBiome(
-          raw[rIdx] as Biome,
-          raw[rIdx - padW] as Biome,
-          raw[rIdx + padW] as Biome,
-          raw[rIdx - 1] as Biome,
-          raw[rIdx + 1] as Biome
-        );
+        if (elevPad[rIdx] < SEA_LEVEL) {
+          out[outRow + x] = Biome.Grass;
+        } else {
+          out[outRow + x] = this.resolveSmoothedBiome(
+            raw[rIdx] as Biome,
+            raw[rIdx - padW] as Biome,
+            raw[rIdx + padW] as Biome,
+            raw[rIdx - 1] as Biome,
+            raw[rIdx + 1] as Biome
+          );
+        }
       }
     }
 
@@ -485,7 +541,7 @@ export class BiomeGenerator {
       return;
     }
 
-    // Apply seeded organic sub-patches across overlapping 22x22 cells
+    // Apply seeded organic sub-patches strictly on flat lowlands (0 <= z <= 1)
     const minCellX = Math.floor(originX / PATCH_CELL_SIZE);
     const maxCellX = Math.floor((originX + width - 1) / PATCH_CELL_SIZE);
     const minCellY = Math.floor(originY / PATCH_CELL_SIZE);
@@ -506,6 +562,10 @@ export class BiomeGenerator {
           const gx = wx - originX;
           const gy = wy - originY;
           if (gx < 0 || gx >= width || gy < 0 || gy >= height) {
+            continue;
+          }
+          const z = elevPad[(gy + 1) * padW + (gx + 1)];
+          if (z < SEA_LEVEL || z > 1) {
             continue;
           }
           const outIdx = gy * width + gx;

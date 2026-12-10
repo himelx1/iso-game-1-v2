@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import { TerrainAssets } from '../engine/assets';
 import { generateRandomSeed, normalizeSeed } from '../engine/seed';
 import {
-  createWorld,
   deleteSavedWorld,
   listSavedWorlds,
   renameSavedWorld,
@@ -14,6 +13,7 @@ interface WorldHubProps {
   assets: TerrainAssets | null;
   assetError: string | null;
   backgroundSeed: number;
+  onCreateWorldRequest: (name: string, seed: number) => void;
   onOpenWorld: (world: WorldRecord) => void;
 }
 
@@ -40,6 +40,7 @@ export function WorldHub({
   assets,
   assetError,
   backgroundSeed,
+  onCreateWorldRequest,
   onOpenWorld,
 }: WorldHubProps) {
   const [activeTab, setActiveTab] = useState<HubTab>('new');
@@ -51,7 +52,6 @@ export function WorldHub({
   const [worldName, setWorldName] = useState('');
   const [randomSeed, setRandomSeed] = useState(true);
   const [customSeedInput, setCustomSeedInput] = useState('');
-  const [creating, setCreating] = useState(false);
 
   // My World menu & inline rename state
   const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null);
@@ -126,7 +126,7 @@ export function WorldHub({
     setCustomSeedInput(cleaned);
   };
 
-  const handleCreateWorld = async (e: React.FormEvent) => {
+  const handleCreateWorld = (e: React.FormEvent) => {
     e.preventDefault();
     setStorageError(null);
 
@@ -135,20 +135,8 @@ export function WorldHub({
         ? generateRandomSeed()
         : normalizeSeed(customSeedInput);
     const finalName = worldName.trim() || `World ${worlds.length + 1}`;
-
-    setCreating(true);
-    try {
-      const record = await createWorld(finalName, resolvedSeed);
-      setWorlds((prev) => [record, ...prev]);
-      setWorldName('');
-      onOpenWorld(record);
-    } catch (err) {
-      setStorageError(
-        err instanceof Error ? err.message : 'Failed to create world.'
-      );
-    } finally {
-      setCreating(false);
-    }
+    setWorldName('');
+    onCreateWorldRequest(finalName, resolvedSeed);
   };
 
   const toggleRowMenu = (
@@ -339,10 +327,9 @@ export function WorldHub({
 
               <button
                 type="submit"
-                disabled={creating || !assets}
-                className="pixel-btn-primary w-full min-h-[48px] px-4 py-2.5 font-pixel text-sm font-bold uppercase disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                className="pixel-btn-primary w-full min-h-[48px] px-4 py-2.5 font-pixel text-sm font-bold uppercase cursor-pointer whitespace-nowrap"
               >
-                {creating ? 'Loading...' : 'Generate'}
+                Generate
               </button>
             </form>
           )}
@@ -404,9 +391,8 @@ export function WorldHub({
                           <div className="flex items-stretch gap-1.5">
                             <button
                               type="button"
-                              disabled={!assets}
                               onClick={() => onOpenWorld(world)}
-                              className="pixel-btn flex-1 min-w-0 min-h-[44px] px-3 py-2 text-left font-pixel text-xs text-slate-100 truncate disabled:opacity-50 cursor-pointer"
+                              className="pixel-btn flex-1 min-w-0 min-h-[44px] px-3 py-2 text-left font-pixel text-xs text-slate-100 truncate cursor-pointer"
                             >
                               {world.name}
                             </button>

@@ -1,11 +1,31 @@
-import { Biome, CHUNK_SIZE, TreeType } from '../types/world';
+import {
+  Biome,
+  CHUNK_SIZE,
+  MAX_ELEVATION,
+  SEA_LEVEL,
+  TreeType,
+} from '../types/world';
 import { BiomeGenerator } from './biomeGenerator';
 import { ElevationGenerator } from './elevationGenerator';
-import { SimplexNoise2D } from './noise';
+import { sampleFbmNormalized, SimplexNoise2D } from './noise';
 import { createPrng, deriveStreamSeed, hashCoords01, hashCoords32 } from './seed';
 
+export interface WeightedTreeVariant {
+  variantId: number;
+  weight: number;
+  pocketWeight?: number;
+}
+
+export const DEFAULT_GRASS_TREE_VARIANTS: ReadonlyArray<WeightedTreeVariant> = [
+  { variantId: TreeType.Green, weight: 0.888, pocketWeight: 0.50 },
+  { variantId: TreeType.Yellow, weight: 0.075, pocketWeight: 0.333 },
+  { variantId: TreeType.Red, weight: 0.037, pocketWeight: 0.167 },
+];
+
+export const SNOW_TREE_VARIANTS: ReadonlyArray<WeightedTreeVariant> = [];
+
 export interface TreeGenerationConfig {
-  // Regional forest fBm parameters
+  // Shared grove fBm noise parameters
   octaves: number;
   initialFrequency: number;
   frequencyMultiplier: number;
@@ -13,46 +33,59 @@ export interface TreeGenerationConfig {
   amplitudeMultiplier: number;
   warpFrequency: number;
   warpStrength: number;
-  // Medium-scale clearing modifier parameters
+  // Secondary clearing modifier
   mediumFrequency: number;
   mediumWarpFrequency: number;
   mediumWarpStrength: number;
-  // Density & probability curve
-  forestThreshold: number;
-  transitionWidth: number;
-  minPlacementProb: number;
-  maxPlacementProb: number;
-  // Variable-radius spacing (tiles)
-  minRadius: number;
-  maxRadius: number;
-  // Winding natural corridor parameters
+  // Grove regime thresholds & spawn chances
+  clearingCutoff: number;       // groveNoise < 0.35 -> 0%
+  deepGroveThreshold: number;   // groveNoise >= 0.65 -> deep grove
+  edgeMinProb: number;          // ~8% at 0.35
+  edgeMaxProb: number;          // ~12% approaching 0.65
+  deepMinProb: number;          // ~22% at 0.65
+  deepMaxProb: number;          // ~28% at 1.0
+  // Regime spacing bounds (tiles)
+  edgeMinRadius: number;        // 2..3 tiles in forest edges
+  edgeMaxRadius: number;
+  deepMinRadius: number;        // 1..2 tiles in deep groves
+  deepMaxRadius: number;
+  // Winding corridor preservation
   corridorFrequency: number;
   corridorWarpFrequency: number;
   corridorWarpStrength: number;
   corridorHalfWidth: number;
+  // Autumn pocket bias threshold
+  autumnFrequency: number;
+  autumnPocketThreshold: number;
 }
 
 export const DEFAULT_TREE_CONFIG: TreeGenerationConfig = {
   octaves: 4,
-  initialFrequency: 0.0028,
+  initialFrequency: 0.0032,
   frequencyMultiplier: 2.0,
   initialAmplitude: 1.0,
-  amplitudeMultiplier: 0.5,
-  warpFrequency: 0.002,
-  warpStrength: 56,
-  mediumFrequency: 0.014,
+  amplitudeMultiplier: 0.48,
+  warpFrequency: 0.0022,
+  warpStrength: 44,
+  mediumFrequency: 0.015,
   mediumWarpFrequency: 0.008,
-  mediumWarpStrength: 18,
-  forestThreshold: 0.19,
-  transitionWidth: 0.25,
-  minPlacementProb: 0.028,
-  maxPlacementProb: 0.94,
-  minRadius: 1.03,
-  maxRadius: 2.92,
+  mediumWarpStrength: 16,
+  clearingCutoff: 0.35,
+  deepGroveThreshold: 0.65,
+  edgeMinProb: 0.08,
+  edgeMaxProb: 0.12,
+  deepMinProb: 0.22,
+  deepMaxProb: 0.28,
+  edgeMinRadius: 2.1,
+  edgeMaxRadius: 2.95,
+  deepMinRadius: 1.25,
+  deepMaxRadius: 1.95,
   corridorFrequency: 0.0052,
   corridorWarpFrequency: 0.0038,
-  corridorWarpStrength: 36,
-  corridorHalfWidth: 0.055,
+  corridorWarpStrength: 34,
+  corridorHalfWidth: 0.05,
+  autumnFrequency: 0.085,
+  autumnPocketThreshold: 0.81,
 };
 
 const FOREST_DENSITY_SALT = 0x3c6ef372;
@@ -64,6 +97,7 @@ const FOREST_MED_WARP_Y_SALT = 0x643c9869;
 const FOREST_CORRIDOR_SALT = 0x4b0f3b58;
 const FOREST_CORR_WARP_X_SALT = 0x19a3c4e1;
 const FOREST_CORR_WARP_Y_SALT = 0x7d2e8b13;
+const FOREST_AUTUMN_SALT = 0x52dce729;
 const FOREST_OFFSET_SALT = 0x9e3779b9;
 const TREE_PLACEMENT_SALT = 0x85ebca6b;
 const TREE_PRIORITY_SALT = 0xc2b2ae35;
@@ -97,18 +131,21 @@ function smoothstep(t: number): number {
 }
 
 /**
- * Independent deterministic procedural tree generator combining:
- * 1. Domain-warped 4-octave Simplex fBm regional forest noise
- * 2. Medium-scale clearing modifier (density = regionalNoise * mediumScaleNoiseModifier)
- * 3. Smoothstep local tree-placement probability (open grasslands -> sparse -> medium -> dense)
- * 4. Low-frequency winding corridor preservation through woodland
- * 5. Deterministic 32-bit coordinate hashing + 3-pass iterated variable-radius Matern type-II spacing
- * 6. Chunk-halo anti-wall & flood-fill connected-component walkability validation
- * 7. Per-tile Grass biome validation and weighted 85% / 10% / 5% color selection
+ * Shared dynamic grove vegetation generator for Normal Grass and Snow biomes:
+ * 1. Shared seeded Grove Density Noise (groveNoise(x, y)):
+ *    - < 0.35: open clearings/meadows (0% spawn)
+ *    - 0.35..0.65: forest edges/scattered woodland (~8-12%, 2-3 tile spacing)
+ *    - >= 0.65: deep groves (~22-28%, 1-2 tile spacing, walkable interior)
+ * 2. Cliff-safe placement blocking front-facing drop-offs (S, SE, SW) and narrow 1-tile passes/ramps.
+ * 3. Weighted biome variants (Grass: 85% Green / 10% Yellow / 5% Red with small autumn pockets;
+ *    Snow: [] empty list ready for future snow-tree assets).
  */
 export class TreeGenerator {
   readonly worldSeed: number;
   readonly config: TreeGenerationConfig;
+  readonly targetBiome: Biome;
+  readonly variants: ReadonlyArray<WeightedTreeVariant>;
+
   private readonly biomeGen: BiomeGenerator;
   private readonly elevationGen: ElevationGenerator;
 
@@ -124,6 +161,8 @@ export class TreeGenerator {
   private readonly corrWarpXNoise: SimplexNoise2D;
   private readonly corrWarpYNoise: SimplexNoise2D;
 
+  private readonly autumnNoise: SimplexNoise2D;
+
   private readonly offsetX: number;
   private readonly offsetY: number;
   private readonly spacingHalo: number;
@@ -132,12 +171,16 @@ export class TreeGenerator {
     worldSeed: number,
     biomeGen: BiomeGenerator,
     elevationGen: ElevationGenerator,
-    config: TreeGenerationConfig = DEFAULT_TREE_CONFIG
+    config: TreeGenerationConfig = DEFAULT_TREE_CONFIG,
+    targetBiome: Biome = Biome.Grass,
+    variants: ReadonlyArray<WeightedTreeVariant> = DEFAULT_GRASS_TREE_VARIANTS
   ) {
     this.worldSeed = worldSeed;
     this.biomeGen = biomeGen;
     this.elevationGen = elevationGen;
     this.config = config;
+    this.targetBiome = targetBiome;
+    this.variants = variants;
 
     this.densityNoise = new SimplexNoise2D(
       deriveStreamSeed(worldSeed, FOREST_DENSITY_SALT)
@@ -169,71 +212,59 @@ export class TreeGenerator {
       deriveStreamSeed(worldSeed, FOREST_CORR_WARP_Y_SALT)
     );
 
+    this.autumnNoise = new SimplexNoise2D(
+      deriveStreamSeed(worldSeed, FOREST_AUTUMN_SALT)
+    );
+
     const offsetRng = createPrng(deriveStreamSeed(worldSeed, FOREST_OFFSET_SALT));
     this.offsetX = (offsetRng() - 0.5) * 8192;
     this.offsetY = (offsetRng() - 0.5) * 8192;
-    this.spacingHalo = Math.ceil(this.config.maxRadius);
+    this.spacingHalo = Math.ceil(
+      Math.max(this.config.edgeMaxRadius, this.config.deepMaxRadius)
+    );
   }
 
   /**
-   * Samples domain-warped 4-octave normalized fBm regional forest noise in [0, 1].
+   * Shared seeded Grove Density Noise map groveNoise(x, y) in [0, 1]
+   * used across both Normal Grass and Snow biomes.
    */
-  sampleRegionalNoise(worldX: number, worldY: number): number {
+  sampleGroveNoise(worldX: number, worldY: number): number {
     const sx = worldX + this.offsetX;
     const sy = worldY + this.offsetY;
+
     const wf = this.config.warpFrequency;
     const w = this.config.warpStrength;
-
     const warpedX = sx + w * this.warpXNoise.sample(sx * wf, sy * wf);
     const warpedY = sy + w * this.warpYNoise.sample(sx * wf, sy * wf);
 
-    let amplitude = this.config.initialAmplitude;
-    let frequency = this.config.initialFrequency;
-    let sum = 0;
-    let maxAmplitude = 0;
+    const macroRaw = sampleFbmNormalized(this.densityNoise, warpedX, warpedY, {
+      octaves: this.config.octaves,
+      frequency: this.config.initialFrequency,
+      lacunarity: this.config.frequencyMultiplier,
+      persistence: this.config.amplitudeMultiplier,
+    });
 
-    for (let i = 0; i < this.config.octaves; i++) {
-      sum +=
-        this.densityNoise.sample(warpedX * frequency, warpedY * frequency) *
-        amplitude;
-      maxAmplitude += amplitude;
-      amplitude *= this.config.amplitudeMultiplier;
-      frequency *= this.config.frequencyMultiplier;
-    }
+    const mwf = this.config.mediumWarpFrequency;
+    const mws = this.config.mediumWarpStrength;
+    const mwx = sx + mws * this.medWarpXNoise.sample(sx * mwf, sy * mwf);
+    const mwy = sy + mws * this.medWarpYNoise.sample(sx * mwf, sy * mwf);
+    const medRaw = sampleFbmNormalized(this.mediumNoise, mwx, mwy, {
+      octaves: 2,
+      frequency: this.config.mediumFrequency,
+      lacunarity: 2.0,
+      persistence: 0.45,
+    });
 
-    if (maxAmplitude <= 0) return 0;
-    return clamp((sum / maxAmplitude) * 0.5 + 0.5, 0, 1);
+    // Stretch combined fBm across [0, 1] so clearings (<0.35), woodland edges (0.35..0.65),
+    // and deep groves (>=0.65) form well-balanced natural zones
+    const combined = macroRaw * 0.72 + medRaw * 0.28;
+    return clamp((combined - 0.5) * 2.15 + 0.5, 0, 1);
   }
 
-  /**
-   * Medium-scale clearing modifier in [0, 1.15] producing organic glades and clearings
-   * inside larger woodland belts.
-   */
-  sampleMediumModifier(worldX: number, worldY: number): number {
-    const sx = worldX + this.offsetX;
-    const sy = worldY + this.offsetY;
-    const wf = this.config.mediumWarpFrequency;
-    const ws = this.config.mediumWarpStrength;
-
-    const wx = sx + ws * this.medWarpXNoise.sample(sx * wf, sy * wf);
-    const wy = sy + ws * this.medWarpYNoise.sample(sx * wf, sy * wf);
-
-    const mf = this.config.mediumFrequency;
-    const o1 = this.mediumNoise.sample(wx * mf, wy * mf);
-    const o2 = this.mediumNoise.sample(wx * mf * 2.0, wy * mf * 2.0) * 0.45;
-    const norm = clamp(((o1 + o2) / 1.45) * 0.5 + 0.5, 0, 1);
-
-    // Dips below 0.34 carve gentle clearings; higher values preserve woodland
-    if (norm < 0.34) {
-      return smoothstep(norm / 0.34) * 0.25;
-    }
-    return 0.25 + smoothstep((norm - 0.34) / 0.66) * 0.9;
+  sampleRegionalNoise(worldX: number, worldY: number): number {
+    return this.sampleGroveNoise(worldX, worldY);
   }
 
-  /**
-   * Returns a smooth attenuation factor in [0, 1] that carves winding, natural
-   * walking corridors through woodland without straight grid roads.
-   */
   getCorridorFactor(worldX: number, worldY: number): number {
     const sx = worldX + this.offsetX;
     const sy = worldY + this.offsetY;
@@ -256,93 +287,208 @@ export class TreeGenerator {
     return 1;
   }
 
-  /**
-   * Computes local forest density D in [0, 1] using regionalNoise * mediumScaleNoiseModifier.
-   */
   getLocalDensity(worldX: number, worldY: number): number {
-    const regional = this.sampleRegionalNoise(worldX, worldY);
-    const mediumMod = this.sampleMediumModifier(worldX, worldY);
-    const combined = regional * mediumMod;
-    return clamp(
-      (combined - this.config.forestThreshold) / this.config.transitionWidth,
+    return this.sampleGroveNoise(worldX, worldY);
+  }
+
+  getPlacementProbability(groveNoise: number, corridorFactor = 1): number {
+    if (groveNoise < this.config.clearingCutoff) {
+      return 0;
+    }
+    if (groveNoise < this.config.deepGroveThreshold) {
+      const t = smoothstep(
+        (groveNoise - this.config.clearingCutoff) /
+          (this.config.deepGroveThreshold - this.config.clearingCutoff)
+      );
+      const base =
+        this.config.edgeMinProb +
+        (this.config.edgeMaxProb - this.config.edgeMinProb) * t;
+      return base * corridorFactor;
+    }
+    const t = smoothstep(
+      (groveNoise - this.config.deepGroveThreshold) /
+        (1 - this.config.deepGroveThreshold)
+    );
+    const base =
+      this.config.deepMinProb +
+      (this.config.deepMaxProb - this.config.deepMinProb) * t;
+    return base * corridorFactor;
+  }
+
+  getExclusionRadius(groveNoise: number): number {
+    if (groveNoise < this.config.deepGroveThreshold) {
+      const t = clamp(
+        (groveNoise - this.config.clearingCutoff) /
+          (this.config.deepGroveThreshold - this.config.clearingCutoff),
+        0,
+        1
+      );
+      return (
+        this.config.edgeMaxRadius -
+        t * (this.config.edgeMaxRadius - this.config.edgeMinRadius)
+      );
+    }
+    const t = clamp(
+      (groveNoise - this.config.deepGroveThreshold) /
+        (1 - this.config.deepGroveThreshold),
       0,
       1
     );
-  }
-
-  /**
-   * Smoothstep placement probability P(x, y), attenuated smoothly along winding corridors.
-   */
-  getPlacementProbability(density: number, corridorFactor = 1): number {
-    const shaped = smoothstep(Math.pow(clamp(density, 0, 1), 0.37));
-    const baseProb =
-      this.config.minPlacementProb +
-      (this.config.maxPlacementProb - this.config.minPlacementProb) * shaped;
-    return baseProb * corridorFactor;
-  }
-
-  /**
-   * Density-dependent exclusion radius r(D) tuned so sparse/medium/dense regions
-   * achieve natural Poisson-disc spacing without grid walls.
-   */
-  getExclusionRadius(density: number): number {
-    const t = Math.pow(clamp(density, 0, 1), 0.48);
     return (
-      this.config.maxRadius -
-      t * (this.config.maxRadius - this.config.minRadius)
+      this.config.deepMaxRadius -
+      t * (this.config.deepMaxRadius - this.config.deepMinRadius)
     );
   }
 
   /**
-   * Validates per-tile ground suitability (must be exact Grass biome tile & valid ground).
+   * Cliff-safe placement rule:
+   * 1. Block spawning on front-facing drop-off edges (where SW (x, y+1), SE (x+1, y),
+   *    or S (x+1, y+1) neighbors have lower elevation than the tile).
+   * 2. Require at least 3 walkable cardinal neighbors (|nz - z| <= 1) so 1-tile
+   *    passes or narrow cliff ramps never become blocked.
+   * Trees at the base of back-facing cliffs are allowed.
    */
-  isSuitableGround(worldX: number, worldY: number): boolean {
-    if (this.biomeGen.getBiomeAt(worldX, worldY) !== Biome.Grass) {
+  isCliffSafeAt(worldX: number, worldY: number): boolean {
+    const z = this.elevationGen.getElevationAt(worldX, worldY);
+    if (z < SEA_LEVEL || z > MAX_ELEVATION) return false;
+
+    const swZ = this.elevationGen.getElevationAt(worldX, worldY + 1);
+    const seZ = this.elevationGen.getElevationAt(worldX + 1, worldY);
+    const sZ = this.elevationGen.getElevationAt(worldX + 1, worldY + 1);
+    if (swZ < z || seZ < z || sZ < z) {
       return false;
     }
-    const z = this.elevationGen.getElevationAt(worldX, worldY);
-    return z >= 0 && z <= 2;
+
+    const nZ = this.elevationGen.getElevationAt(worldX, worldY - 1);
+    const wZ = this.elevationGen.getElevationAt(worldX - 1, worldY);
+    let walkableCardinal = 0;
+    if (Math.abs(nZ - z) <= 1) walkableCardinal++;
+    if (Math.abs(swZ - z) <= 1) walkableCardinal++;
+    if (Math.abs(wZ - z) <= 1) walkableCardinal++;
+    if (Math.abs(seZ - z) <= 1) walkableCardinal++;
+
+    return walkableCardinal >= 3;
+  }
+
+  /**
+   * Validates per-tile ground suitability (must match targetBiome & be cliff-safe).
+   */
+  isSuitableGround(worldX: number, worldY: number): boolean {
+    if (this.biomeGen.getBiomeAt(worldX, worldY) !== this.targetBiome) {
+      return false;
+    }
+    return this.isCliffSafeAt(worldX, worldY);
+  }
+
+  private isCliffSafeInGrid(
+    gx: number,
+    gy: number,
+    gridSize: number,
+    elevGrid: Int8Array
+  ): boolean {
+    if (gx <= 0 || gx >= gridSize - 1 || gy <= 0 || gy >= gridSize - 1) {
+      return false;
+    }
+    const idx = gy * gridSize + gx;
+    const z = elevGrid[idx];
+    if (z < SEA_LEVEL || z > MAX_ELEVATION) {
+      return false;
+    }
+    const swZ = elevGrid[idx + gridSize]; // (x, y+1)
+    const seZ = elevGrid[idx + 1];        // (x+1, y)
+    const sZ = elevGrid[idx + gridSize + 1]; // (x+1, y+1)
+    if (swZ < z || seZ < z || sZ < z) {
+      return false;
+    }
+
+    const nZ = elevGrid[idx - gridSize];
+    const wZ = elevGrid[idx - 1];
+    let walkableCardinal = 0;
+    if (Math.abs(nZ - z) <= 1) walkableCardinal++;
+    if (Math.abs(swZ - z) <= 1) walkableCardinal++;
+    if (Math.abs(wZ - z) <= 1) walkableCardinal++;
+    if (Math.abs(seZ - z) <= 1) walkableCardinal++;
+
+    return walkableCardinal >= 3;
   }
 
   private evaluateCandidate(
     worldX: number,
     worldY: number
   ): { candidate: boolean; radius: number; priority: number } {
+    if (this.variants.length === 0) {
+      return { candidate: false, radius: this.config.edgeMaxRadius, priority: 0 };
+    }
     if (!this.isSuitableGround(worldX, worldY)) {
-      return { candidate: false, radius: this.config.maxRadius, priority: 0 };
+      return { candidate: false, radius: this.config.edgeMaxRadius, priority: 0 };
     }
 
     const corridorFactor = this.getCorridorFactor(worldX, worldY);
     if (corridorFactor <= 0) {
-      return { candidate: false, radius: this.config.maxRadius, priority: 0 };
+      return { candidate: false, radius: this.config.edgeMaxRadius, priority: 0 };
     }
 
-    const density = this.getLocalDensity(worldX, worldY);
-    const prob = this.getPlacementProbability(density, corridorFactor);
+    const grove = this.sampleGroveNoise(worldX, worldY);
+    const prob = this.getPlacementProbability(grove, corridorFactor);
     if (prob <= 0) {
-      return { candidate: false, radius: this.config.maxRadius, priority: 0 };
+      return { candidate: false, radius: this.config.edgeMaxRadius, priority: 0 };
     }
 
     const rVal = hashCoords01(this.worldSeed, worldX, worldY, TREE_PLACEMENT_SALT);
     if (rVal >= prob) {
-      return { candidate: false, radius: this.config.maxRadius, priority: 0 };
+      return { candidate: false, radius: this.config.edgeMaxRadius, priority: 0 };
     }
 
     return {
       candidate: true,
-      radius: this.getExclusionRadius(density),
+      radius: this.getExclusionRadius(grove),
       priority: hashCoords32(this.worldSeed, worldX, worldY, TREE_PRIORITY_SALT),
     };
   }
 
   /**
-   * Deterministic weighted tree color selection (85% Green, 10% Yellow, 5% Red).
+   * Deterministic weighted tree variant selection.
+   * For Grass: overall ~85% Green, ~10% Yellow, ~5% Red with subtle secondary
+   * autumn pocket noise so Yellow and Red occasionally cluster in 2-3 tree pockets.
+   * For Snow ([]): returns 0 until snow tree assets are added.
    */
+  selectVariantId(worldX: number, worldY: number): number {
+    if (this.variants.length === 0) {
+      return 0;
+    }
+
+    const sx = worldX + this.offsetX;
+    const sy = worldY + this.offsetY;
+    const af = this.config.autumnFrequency;
+    const autumnVal = clamp(
+      this.autumnNoise.sample(sx * af, sy * af) * 0.5 + 0.5,
+      0,
+      1
+    );
+    const inAutumnPocket = autumnVal > this.config.autumnPocketThreshold;
+
+    let totalWeight = 0;
+    for (const v of this.variants) {
+      totalWeight += inAutumnPocket ? v.pocketWeight ?? v.weight : v.weight;
+    }
+    if (totalWeight <= 0) return 0;
+
+    const roll =
+      hashCoords01(this.worldSeed, worldX, worldY, TREE_COLOR_SALT) * totalWeight;
+    let accum = 0;
+    for (const v of this.variants) {
+      const w = inAutumnPocket ? v.pocketWeight ?? v.weight : v.weight;
+      if (w <= 0) continue;
+      accum += w;
+      if (roll < accum) {
+        return v.variantId;
+      }
+    }
+    return this.variants[this.variants.length - 1].variantId;
+  }
+
   selectTreeColor(worldX: number, worldY: number): TreeType {
-    const c = hashCoords01(this.worldSeed, worldX, worldY, TREE_COLOR_SALT);
-    if (c < 0.85) return TreeType.Green;
-    if (c < 0.95) return TreeType.Yellow;
-    return TreeType.Red;
+    return this.selectVariantId(worldX, worldY) as TreeType;
   }
 
   private outranks(
@@ -358,11 +504,11 @@ export class TreeGenerator {
     return ny > cy;
   }
 
-  /**
-   * Evaluates standalone deterministic tree placement at (worldX, worldY) before
-   * chunk-halo walkability validation. Used only as fallback for uncached distant tiles.
-   */
   getTreeAt(worldX: number, worldY: number): TreeType {
+    if (this.variants.length === 0) {
+      return TreeType.None;
+    }
+
     const center = this.evaluateCandidate(worldX, worldY);
     if (!center.candidate) {
       return TreeType.None;
@@ -373,7 +519,7 @@ export class TreeGenerator {
       for (let dx = -halo; dx <= halo; dx++) {
         if (dx === 0 && dy === 0) continue;
         const dist = Math.hypot(dx, dy);
-        if (dist >= this.config.maxRadius) continue;
+        if (dist >= this.config.edgeMaxRadius) continue;
 
         const nx = worldX + dx;
         const ny = worldY + dy;
@@ -400,17 +546,13 @@ export class TreeGenerator {
     return this.selectTreeColor(worldX, worldY);
   }
 
-  /**
-   * Checks movement validity inside the local validation grid using exact
-   * elevation and diagonal corner-cutting rules.
-   */
   private canStepInGrid(
     ax: number,
     ay: number,
     bx: number,
     by: number,
     gridSize: number,
-    elevGrid: Uint8Array,
+    elevGrid: Int8Array,
     treeMask: Uint8Array
   ): boolean {
     if (bx < 0 || bx >= gridSize || by < 0 || by >= gridSize) return false;
@@ -443,29 +585,24 @@ export class TreeGenerator {
     return true;
   }
 
-  /**
-   * Generates a 32x32 Uint8Array of TreeType values for chunk (chunkX, chunkY):
-   * 1. Evaluates multi-field density, corridors, and spacing candidates across a full
-   *    neighboring-chunk halo.
-   * 2. Runs 3-pass iterated variable-radius Matern type-II selection.
-   * 3. Breaks overcrowded clumps/walls deterministically.
-   * 4. Runs chunk-halo BFS connected-component walkability validation so routes and
-   *    clearings remain connected across chunk borders.
-   */
   generateChunkTrees(
     chunkX: number,
     chunkY: number,
     chunkBiomes?: Uint8Array
   ): Uint8Array {
+    if (this.variants.length === 0) {
+      // Runs identical shared grove logic wired to empty snow-tree asset list ([]) -> 0 trees
+      return new Uint8Array(CHUNK_SIZE * CHUNK_SIZE);
+    }
+
     const walkHalo = 12;
-    const rMaxCeil = this.spacingHalo; // ceil(maxRadius) = 4
-    const spaceHalo = rMaxCeil * 3; // exact finite horizon for 3 passes = 12
+    const rMaxCeil = this.spacingHalo; // 3
+    const spaceHalo = rMaxCeil * 3; // 9
     const walkSize = CHUNK_SIZE + walkHalo * 2; // 56x56
-    const candSize = walkSize + spaceHalo * 2; // 80x80
-    const totalHalo = walkHalo + spaceHalo;
+    const candSize = walkSize + spaceHalo * 2; // 74x74
+    const totalHalo = walkHalo + spaceHalo; // 21
 
     const candCount = candSize * candSize;
-    // candState: 0 = inactive/rejected, 1 = active candidate, 2 = accepted tree
     const candState = new Uint8Array(candCount);
     const radii = new Float32Array(candCount);
     const priorities = new Uint32Array(candCount);
@@ -483,32 +620,43 @@ export class TreeGenerator {
       haloBiomes
     );
 
-    // Step 1: Candidate evaluation over candidate halo
-    for (let cy = 0; cy < candSize; cy++) {
+    const haloElev = new Int8Array(candCount);
+    this.elevationGen.fillElevationGrid(
+      originX - totalHalo,
+      originY - totalHalo,
+      candSize,
+      candSize,
+      haloElev
+    );
+
+    // Step 1: Candidate evaluation over candidate halo using shared groveNoise & cliff-safety
+    for (let cy = 1; cy < candSize - 1; cy++) {
       const wy = originY + cy - totalHalo;
       const ly = cy - totalHalo;
       const rowOffset = cy * candSize;
-      for (let cx = 0; cx < candSize; cx++) {
+      for (let cx = 1; cx < candSize - 1; cx++) {
         const wx = originX + cx - totalHalo;
         const lx = cx - totalHalo;
         const idx = rowOffset + cx;
 
-        const isGrass =
+        const isTargetBiome =
           chunkBiomes &&
           lx >= 0 &&
           lx < CHUNK_SIZE &&
           ly >= 0 &&
           ly < CHUNK_SIZE
-            ? chunkBiomes[ly * CHUNK_SIZE + lx] === Biome.Grass
-            : haloBiomes[idx] === Biome.Grass;
+            ? chunkBiomes[ly * CHUNK_SIZE + lx] === this.targetBiome
+            : haloBiomes[idx] === this.targetBiome;
 
-        if (!isGrass) continue;
+        if (!isTargetBiome) continue;
 
         const rVal = hashCoords01(this.worldSeed, wx, wy, TREE_PLACEMENT_SALT);
-        if (rVal >= this.config.maxPlacementProb) continue;
+        if (rVal >= this.config.deepMaxProb) continue;
 
-        const density = this.getLocalDensity(wx, wy);
-        const baseProb = this.getPlacementProbability(density, 1);
+        if (!this.isCliffSafeInGrid(cx, cy, candSize, haloElev)) continue;
+
+        const grove = this.sampleGroveNoise(wx, wy);
+        const baseProb = this.getPlacementProbability(grove, 1);
         if (rVal >= baseProb) continue;
 
         const corridorFactor = this.getCorridorFactor(wx, wy);
@@ -517,7 +665,7 @@ export class TreeGenerator {
         const prob = baseProb * corridorFactor;
         if (rVal < prob) {
           candState[idx] = 1;
-          radii[idx] = this.getExclusionRadius(density);
+          radii[idx] = this.getExclusionRadius(grove);
           priorities[idx] = hashCoords32(this.worldSeed, wx, wy, TREE_PRIORITY_SALT);
           activeIndices.push(idx);
         }
@@ -581,7 +729,6 @@ export class TreeGenerator {
 
       if (acceptedInPass.length === 0) break;
 
-      // Commit accepted trees and permanently suppress candidates inside their exclusion discs
       for (let i = 0; i < acceptedInPass.length; i++) {
         const aIdx = acceptedInPass[i];
         candState[aIdx] = 2;
@@ -613,7 +760,6 @@ export class TreeGenerator {
         }
       }
 
-      // Compact active list for next pass
       let writePos = 0;
       for (let i = 0; i < activeIndices.length; i++) {
         const idx = activeIndices[i];
@@ -624,18 +770,10 @@ export class TreeGenerator {
       activeIndices.length = writePos;
     }
 
-    // Copy accepted trees & cached chunk-halo elevations into 56x56 walkability grid
+    // Copy accepted trees & cached elevations into 56x56 walkability grid
     const walkCount = walkSize * walkSize;
     const treeMask = new Uint8Array(walkCount);
-    const elevGrid = new Uint8Array(walkCount);
-    this.elevationGen.fillElevationGrid(
-      originX - walkHalo,
-      originY - walkHalo,
-      walkSize,
-      walkSize,
-      elevGrid
-    );
-
+    const elevGrid = new Int8Array(walkCount);
     const treePrio = new Uint32Array(walkCount);
     const survivingList: Array<{ gx: number; gy: number; prio: number }> = [];
 
@@ -645,8 +783,9 @@ export class TreeGenerator {
       const cRow = cy * candSize;
       for (let gx = 0; gx < walkSize; gx++) {
         const cIdx = cRow + (gx + spaceHalo);
+        const wIdx = wRow + gx;
+        elevGrid[wIdx] = haloElev[cIdx];
         if (candState[cIdx] === 2) {
-          const wIdx = wRow + gx;
           const p = priorities[cIdx];
           treeMask[wIdx] = 1;
           treePrio[wIdx] = p;
@@ -655,7 +794,7 @@ export class TreeGenerator {
       }
     }
 
-    // Step 3A: Anti-wall filter (prevents solid >=3-tree orthogonal walls or >=4-neighbor blobs)
+    // Step 3A: Anti-wall & minimum 3 walkable cardinal neighbors filter
     survivingList.sort((a, b) => a.prio - b.prio);
     for (const item of survivingList) {
       const gx = item.gx;
@@ -663,6 +802,7 @@ export class TreeGenerator {
       const idx = gy * walkSize + gx;
       if (treeMask[idx] === 0) continue;
 
+      const tz = elevGrid[idx];
       let neighborTrees = 0;
       let orthoTrees = 0;
       for (const [dx, dy] of ALL_DIRS) {
@@ -674,13 +814,24 @@ export class TreeGenerator {
           if (dx === 0 || dy === 0) orthoTrees++;
         }
       }
-      if (orthoTrees >= 2 || neighborTrees >= 4) {
+
+      let walkableOpenCardinal = 0;
+      for (const [dx, dy] of ORTHO_DIRS) {
+        const nx = gx + dx;
+        const ny = gy + dy;
+        if (nx < 0 || nx >= walkSize || ny < 0 || ny >= walkSize) continue;
+        const nIdx = ny * walkSize + nx;
+        if (treeMask[nIdx] === 0 && Math.abs(elevGrid[nIdx] - tz) <= 1) {
+          walkableOpenCardinal++;
+        }
+      }
+
+      if (orthoTrees >= 2 || neighborTrees >= 4 || walkableOpenCardinal < 3) {
         treeMask[idx] = 0;
       }
     }
 
-    // Step 3B: Flood-fill connected-component validation across chunk + halo
-    // Reconnects all walkable pockets or enclosed clearings trapped by tree rings in batch passes
+    // Step 3B: Flood-fill connected-component walkability validation
     const compIds = new Int32Array(walkCount);
     const bfsQueue = new Int32Array(walkCount);
 
@@ -790,7 +941,6 @@ export class TreeGenerator {
         }
       }
 
-      // Fallback for diagonal-bordered pockets where no single tree bridges two components orthogonally
       if (!removedAny) {
         for (let gy = 1; gy < walkSize - 1; gy++) {
           const rowOffset = gy * walkSize;
@@ -838,7 +988,7 @@ export class TreeGenerator {
       if (!removedAny) break;
     }
 
-    // Step 4: Extract final 32x32 chunk trees with independent weighted color selection
+    // Step 4: Extract final 32x32 chunk trees with weighted variant selection
     const trees = new Uint8Array(CHUNK_SIZE * CHUNK_SIZE);
     for (let ly = 0; ly < CHUNK_SIZE; ly++) {
       const gy = ly + walkHalo;
@@ -848,11 +998,11 @@ export class TreeGenerator {
       for (let lx = 0; lx < CHUNK_SIZE; lx++) {
         const gx = lx + walkHalo;
         const wx = originX + lx;
-        const isGrassTile = chunkBiomes
-          ? chunkBiomes[chunkRow + lx] === Biome.Grass
-          : this.biomeGen.getBiomeAt(wx, wy) === Biome.Grass;
-        if (isGrassTile && treeMask[walkRow + gx] !== 0) {
-          trees[chunkRow + lx] = this.selectTreeColor(wx, wy);
+        const isTarget = chunkBiomes
+          ? chunkBiomes[chunkRow + lx] === this.targetBiome
+          : this.biomeGen.getBiomeAt(wx, wy) === this.targetBiome;
+        if (isTarget && treeMask[walkRow + gx] !== 0) {
+          trees[chunkRow + lx] = this.selectVariantId(wx, wy);
         }
       }
     }

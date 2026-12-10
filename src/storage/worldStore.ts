@@ -81,14 +81,14 @@ export async function listSavedWorlds(): Promise<WorldRecord[]> {
   return [...(records ?? [])].sort((a, b) => b.lastPlayedAt - a.lastPlayedAt);
 }
 
-export async function createWorld(name: string, rawSeed: number | string): Promise<WorldRecord> {
+export async function createWorldFromManager(
+  name: string,
+  manager: ChunkManager
+): Promise<WorldRecord> {
   const trimmedName = name.trim();
   if (!trimmedName) {
     throw new Error('World name is required.');
   }
-  const seed = normalizeSeed(rawSeed);
-  const manager = new ChunkManager(seed, CURRENT_WORLD_GEN_VERSION);
-  manager.preloadAround(0, 0, 1);
   const spawn = manager.findNearestOpenTile(0, 0);
   const startZ: Elevation = manager.getElevationAt(spawn.x, spawn.y);
   const now = Date.now();
@@ -96,8 +96,8 @@ export async function createWorld(name: string, rawSeed: number | string): Promi
   const record: WorldRecord = {
     id: createWorldId(),
     name: trimmedName,
-    seed,
-    worldGenVersion: CURRENT_WORLD_GEN_VERSION,
+    seed: manager.seed,
+    worldGenVersion: manager.worldGenVersion,
     createdAt: now,
     lastPlayedAt: now,
     playerX: spawn.x,
@@ -107,6 +107,17 @@ export async function createWorld(name: string, rawSeed: number | string): Promi
 
   await runTransaction('readwrite', (store) => store.add(record));
   return record;
+}
+
+export async function createWorld(name: string, rawSeed: number | string): Promise<WorldRecord> {
+  const trimmedName = name.trim();
+  if (!trimmedName) {
+    throw new Error('World name is required.');
+  }
+  const seed = normalizeSeed(rawSeed);
+  const manager = new ChunkManager(seed, CURRENT_WORLD_GEN_VERSION);
+  manager.preloadAround(0, 0, 1);
+  return createWorldFromManager(trimmedName, manager);
 }
 
 export async function getWorldById(id: string): Promise<WorldRecord | undefined> {

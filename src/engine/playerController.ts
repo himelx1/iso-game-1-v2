@@ -1,10 +1,11 @@
-import { Direction8, Elevation, GridPoint } from '../types/world';
+import { Direction8, Elevation, GridPoint, SEA_LEVEL } from '../types/world';
 import { CharacterMotion } from './characterSprite';
 import { ChunkManager } from './chunkManager';
 import { findElevationPath } from './pathfinding';
 
 const WALK_SPEED_TILES_PER_SEC = 3.6;
 const CLIMB_SPEED_MULTIPLIER = 0.78;
+const SWIM_SPEED_MULTIPLIER = 0.74;
 
 interface ActiveFade {
   x: number;
@@ -39,6 +40,7 @@ export class PlayerController {
   worldZ: number;
   direction: Direction8 = Direction8.S;
   isWalking = false;
+  isSwimming = false;
   animTime = 0;
 
   private path: GridPoint[] = [];
@@ -57,6 +59,7 @@ export class PlayerController {
     this.worldX = initialX;
     this.worldY = initialY;
     this.worldZ = initialZ;
+    this.isSwimming = initialZ < SEA_LEVEL;
   }
 
   get moveDirX(): number {
@@ -71,7 +74,18 @@ export class PlayerController {
     return this.destination;
   }
 
+  /**
+   * Visual surface elevation: floats cleanly at Sea Level (0) while swimming
+   * or transitioning through water, and follows land groundHeight otherwise.
+   */
+  get renderZ(): number {
+    return Math.max(SEA_LEVEL, this.worldZ);
+  }
+
   get motionState(): CharacterMotion {
+    if (this.isSwimming) {
+      return this.isWalking ? 'swimMove' : 'swimIdle';
+    }
     if (!this.isWalking) return 'idle';
     if (this.segmentEndZ > this.segmentStartZ) return 'climbUp';
     if (this.segmentEndZ < this.segmentStartZ) return 'climbDown';
@@ -79,17 +93,23 @@ export class PlayerController {
   }
 
   get activeClimbTarget(): GridPoint | null {
-    if (!this.isWalking || !this.segmentEnd || this.segmentEndZ <= this.segmentStartZ) {
+    if (
+      this.isSwimming ||
+      !this.isWalking ||
+      !this.segmentEnd ||
+      this.segmentEndZ <= this.segmentStartZ
+    ) {
       return null;
     }
     return this.segmentEnd;
   }
 
   get occlusionZ(): number {
-    if (this.isWalking && this.segmentEndZ > this.segmentStartZ) {
-      return Math.max(this.worldZ, this.segmentEndZ);
+    const baseZ = this.renderZ;
+    if (!this.isSwimming && this.isWalking && this.segmentEndZ > this.segmentStartZ) {
+      return Math.max(baseZ, this.segmentEndZ);
     }
-    return this.worldZ;
+    return baseZ;
   }
 
   /**
@@ -105,21 +125,17 @@ export class PlayerController {
     const endD = this.segmentEnd.x + this.segmentEnd.y;
     const p = this.segmentProgress;
 
-    if (this.segmentEndZ > this.segmentStartZ) {
-      // Climbing UP onto a front tile: character stays on the camera side of the cliff wall
+    if (!this.isSwimming && this.segmentEndZ > this.segmentStartZ) {
       if (endD >= startD) {
         return endD;
       }
-      // Climbing UP a cliff facing the camera: stay in front of the wall until stepping onto the ledge
       return p >= 0.58 ? endD : startD;
     }
 
-    if (this.segmentEndZ < this.segmentStartZ) {
-      // Descending DOWN toward front tile: stay in front of upper cliff wall
+    if (!this.isSwimming && this.segmentEndZ < this.segmentStartZ) {
       if (endD > startD) {
         return endD;
       }
-      // Descending DOWN behind a tile: drop behind upper ledge once clearing its back rim
       return p >= 0.45 ? endD : startD;
     }
 
@@ -128,7 +144,7 @@ export class PlayerController {
 
   /**
    * Returns a temporary opacity map for previous tiles involved in recent
-   * elevation transitions, smoothly dipping and restoring back to 1.0.
+   * land elevation transitions, smoothly dipping and restoring back to 1.0.
    */
   getTileOpacities(): Map<string, number> {
     const map = new Map<string, number>();
@@ -196,6 +212,14 @@ export class PlayerController {
     this.advanceSegment(chunkManager);
   }
 
+  private syncSwimmingState(chunkManager: ChunkManager): void {
+    const tileZ = chunkManager.getElevationAt(
+      Math.round(this.worldX),
+      Math.round(this.worldY)
+    );
+    this.isSwimming = tileZ < SEA_LEVEL;
+  }
+
   private advanceSegment(chunkManager: ChunkManager): boolean {
     const next = this.path.shift();
     if (!next) {
@@ -210,6 +234,7 @@ export class PlayerController {
       this.worldX = snappedX;
       this.worldY = snappedY;
       this.worldZ = chunkManager.getElevationAt(snappedX, snappedY);
+      this.isSwimming = this.worldZ < SEA_LEVEL;
       return false;
     }
 
@@ -228,8 +253,13 @@ export class PlayerController {
     this.lastMoveDirX = dx;
     this.lastMoveDirY = dy;
     this.isWalking = true;
+    this.syncSwimmingState(chunkManager);
 
-    if (this.segmentEndZ !== this.segmentStartZ) {
+    if (
+      this.segmentStartZ >= SEA_LEVEL &&
+      this.segmentEndZ >= SEA_LEVEL &&
+      this.segmentEndZ !== this.segmentStartZ
+    ) {
       this.triggerElevationFade(currX, currY);
     }
 
@@ -241,13 +271,14 @@ export class PlayerController {
     if (dz === 0) {
       return this.segmentStartZ;
     }
+    if (this.segmentStartZ < SEA_LEVEL || this.segmentEndZ < SEA_LEVEL) {
+      return this.segmentStartZ + dz * p;
+    }
     if (dz > 0) {
-      // Climbing UP: smooth ease-out step onto ledge + subtle step-up arc
       const ease = 1 - Math.pow(1 - p, 2.1);
       const arc = Math.sin(p * Math.PI) * 0.12;
       return this.segmentStartZ + dz * ease + arc;
     }
-    // Descending DOWN: step forward off upper surface, then smooth controlled drop
     const ease =
       p < 0.25
         ? 0.12 * (p / 0.25)
@@ -263,7 +294,6 @@ export class PlayerController {
     const dt = Math.min(dtSeconds, 0.05);
     this.animTime += dt;
 
-    // Advance active elevation transition fades
     if (this.fades.length > 0) {
       for (const fade of this.fades) {
         fade.elapsed += dt;
@@ -272,11 +302,15 @@ export class PlayerController {
     }
 
     if (!this.isWalking || !this.segmentStart || !this.segmentEnd) {
+      this.syncSwimmingState(chunkManager);
       return false;
     }
 
-    const isClimbing = this.segmentEndZ !== this.segmentStartZ;
-    const speed = isClimbing
+    const isClimbing =
+      !this.isSwimming && this.segmentEndZ !== this.segmentStartZ;
+    const speed = this.isSwimming
+      ? WALK_SPEED_TILES_PER_SEC * SWIM_SPEED_MULTIPLIER
+      : isClimbing
       ? WALK_SPEED_TILES_PER_SEC * CLIMB_SPEED_MULTIPLIER
       : WALK_SPEED_TILES_PER_SEC;
     let remainingDist = speed * dt;
@@ -294,6 +328,7 @@ export class PlayerController {
           this.segmentStart.y +
           (this.segmentEnd.y - this.segmentStart.y) * this.segmentProgress;
         this.worldZ = this.computeInterpolatedZ(this.segmentProgress);
+        this.syncSwimmingState(chunkManager);
       } else {
         remainingDist -= distLeft;
         this.worldX = this.segmentEnd.x;

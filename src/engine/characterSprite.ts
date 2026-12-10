@@ -1,6 +1,12 @@
 import { Direction8 } from '../types/world';
 
-export type CharacterMotion = 'idle' | 'walk' | 'climbUp' | 'climbDown';
+export type CharacterMotion =
+  | 'idle'
+  | 'walk'
+  | 'climbUp'
+  | 'climbDown'
+  | 'swimIdle'
+  | 'swimMove';
 
 const SPRITE_WIDTH = 13;
 const SPRITE_HEIGHT = 13;
@@ -42,7 +48,7 @@ function fillRect(
 
 /**
  * Generates an original compact 13x13 pixel-art explorer sprite with clear
- * proportions, visible feet, 8-direction facing, and climbing/descending poses.
+ * proportions, visible feet, 8-direction facing, climbing poses, and swimming frames.
  */
 function paintCharacterFrame(
   dir: Direction8,
@@ -55,8 +61,9 @@ function paintCharacterFrame(
   const ctx = canvas.getContext('2d');
   if (!ctx) return canvas;
 
-  const grid: Array<Array<string | null>> = Array.from({ length: SPRITE_HEIGHT }, () =>
-    Array<string | null>(SPRITE_WIDTH).fill(null)
+  const grid: Array<Array<string | null>> = Array.from(
+    { length: SPRITE_HEIGHT },
+    () => Array<string | null>(SPRITE_WIDTH).fill(null)
   );
 
   const set: PixelSetter = (x, y, color) => {
@@ -67,7 +74,8 @@ function paintCharacterFrame(
     }
   };
 
-  const isWalking = motion !== 'idle';
+  const isSwim = motion === 'swimIdle' || motion === 'swimMove';
+  const isWalking = motion !== 'idle' && motion !== 'swimIdle';
   const phase = isWalking ? animStep % 4 : animStep % 2;
 
   const bobY =
@@ -97,7 +105,11 @@ function paintCharacterFrame(
   let faceX = 0;
   if (dir === Direction8.E || dir === Direction8.NE || dir === Direction8.SE) {
     faceX = 1;
-  } else if (dir === Direction8.W || dir === Direction8.NW || dir === Direction8.SW) {
+  } else if (
+    dir === Direction8.W ||
+    dir === Direction8.NW ||
+    dir === Direction8.SW
+  ) {
     faceX = -1;
   }
 
@@ -106,64 +118,74 @@ function paintCharacterFrame(
   const torsoTop = 6 + bobY;
   const legTop = 9 + bobY;
 
-  // 1. Legs & clearly visible feet (anchored at y = 10..11, bottom outline at y = 12)
-  const leftStepUp =
-    motion === 'climbUp'
-      ? phase === 0 || phase === 1
-        ? 1
-        : 0
-      : motion === 'walk'
-      ? phase === 0
-        ? 1
-        : 0
-      : 0;
-  const rightStepUp =
-    motion === 'climbUp'
-      ? phase === 2 || phase === 3
-        ? 1
-        : 0
-      : motion === 'walk'
-      ? phase === 2
-        ? 1
-        : 0
-      : 0;
-
-  if (isSide) {
-    const stride = isWalking ? (phase === 0 ? 1 : phase === 2 ? -1 : 0) : 0;
-    const backFootX = cx - 1 - stride;
-    const frontFootX = cx + stride;
-    // Back leg + boot
-    set(backFootX, legTop, PALETTE.pantsDark);
-    fillRect(set, backFootX, legTop + 1 - rightStepUp, 2, 1, PALETTE.bootsDark);
-    // Front leg + boot
-    set(frontFootX, legTop, PALETTE.pants);
-    fillRect(
-      set,
-      frontFootX + (faceX > 0 ? 0 : -1),
-      legTop + 1 - leftStepUp,
-      2,
-      1,
-      PALETTE.boots
-    );
+  // 1. Legs & boots (or tucked kicking legs for swimming)
+  if (isSwim) {
+    const kickShift =
+      motion === 'swimMove' ? (phase === 0 ? 1 : phase === 2 ? -1 : 0) : 0;
+    set(cx - 1 + kickShift, legTop, PALETTE.pants);
+    set(cx + 1 - kickShift, legTop, PALETTE.pantsDark);
   } else {
-    const legShift = isDiagonal ? faceX : 0;
-    const lx = cx - 2 + legShift;
-    const rx = cx + 1 + legShift;
+    const leftStepUp =
+      motion === 'climbUp'
+        ? phase === 0 || phase === 1
+          ? 1
+          : 0
+        : motion === 'walk'
+        ? phase === 0
+          ? 1
+          : 0
+        : 0;
+    const rightStepUp =
+      motion === 'climbUp'
+        ? phase === 2 || phase === 3
+          ? 1
+          : 0
+        : motion === 'walk'
+        ? phase === 2
+          ? 1
+          : 0
+        : 0;
 
-    // Left leg & visible boot
-    set(lx, legTop, PALETTE.pants);
-    fillRect(set, lx, legTop + 1 - leftStepUp, 2, 1, PALETTE.boots);
+    if (isSide) {
+      const stride = isWalking ? (phase === 0 ? 1 : phase === 2 ? -1 : 0) : 0;
+      const backFootX = cx - 1 - stride;
+      const frontFootX = cx + stride;
+      set(backFootX, legTop, PALETTE.pantsDark);
+      fillRect(set, backFootX, legTop + 1 - rightStepUp, 2, 1, PALETTE.bootsDark);
+      set(frontFootX, legTop, PALETTE.pants);
+      fillRect(
+        set,
+        frontFootX + (faceX > 0 ? 0 : -1),
+        legTop + 1 - leftStepUp,
+        2,
+        1,
+        PALETTE.boots
+      );
+    } else {
+      const legShift = isDiagonal ? faceX : 0;
+      const lx = cx - 2 + legShift;
+      const rx = cx + 1 + legShift;
 
-    // Right leg & visible boot
-    set(rx, legTop, PALETTE.pantsDark);
-    fillRect(set, rx - 1, legTop + 1 - rightStepUp, 2, 1, PALETTE.bootsDark);
+      set(lx, legTop, PALETTE.pants);
+      fillRect(set, lx, legTop + 1 - leftStepUp, 2, 1, PALETTE.boots);
+
+      set(rx, legTop, PALETTE.pantsDark);
+      fillRect(set, rx - 1, legTop + 1 - rightStepUp, 2, 1, PALETTE.bootsDark);
+    }
   }
 
   // 2. Compact Tunic & Scarf
   const torsoW = isSide ? 4 : 5;
   const torsoLeft = cx - Math.floor(torsoW / 2);
   fillRect(set, torsoLeft, torsoTop, torsoW, 3, PALETTE.tunic);
-  fillRect(set, torsoLeft, torsoTop, Math.ceil(torsoW / 2), 3, PALETTE.tunicLight);
+  fillRect(
+    set,
+    torsoLeft,
+    torsoTop,
+    Math.ceil(torsoW / 2),
+    3,
+    PALETTE.tunicLight
+  );
   set(torsoLeft + torsoW - 1, torsoTop + 1, PALETTE.tunicDark);
   set(torsoLeft + torsoW - 1, torsoTop + 2, PALETTE.tunicDark);
 
@@ -176,29 +198,60 @@ function paintCharacterFrame(
     fillRect(set, packX, torsoTop, Math.max(2, torsoW - 2), 2, PALETTE.pack);
   }
 
-  // 3. Arms (wider balance on climbUp/climbDown, rhythmic swing on walk)
-  const armReachY =
-    motion === 'climbUp' ? -1 : motion === 'climbDown' ? 0 : 0;
-  const armSwing =
-    motion === 'walk' || motion === 'climbUp'
-      ? phase === 0
-        ? 1
-        : phase === 2
-        ? -1
-        : 0
-      : 0;
-
-  if (isSide) {
-    const armX = cx + armSwing * faceX;
-    set(armX, torsoTop + 1 + armReachY, PALETTE.tunicLight);
-    set(armX, torsoTop + 2 + armReachY, PALETTE.skin);
+  // 3. Arms (wide treading or alternating swimming stroke when in water)
+  if (motion === 'swimIdle') {
+    const treadY = torsoTop + (phase === 1 ? 0 : 1);
+    if (isSide) {
+      set(cx + faceX * 2, treadY, PALETTE.tunicLight);
+      set(cx + faceX * 2, treadY + 1, PALETTE.skin);
+    } else {
+      set(torsoLeft - 1, treadY, PALETTE.tunicLight);
+      set(torsoLeft - 2, treadY + 1, PALETTE.skin);
+      set(torsoLeft + torsoW, treadY, PALETTE.tunicDark);
+      set(torsoLeft + torsoW + 1, treadY + 1, PALETTE.skinShade);
+    }
+  } else if (motion === 'swimMove') {
+    // Alternating pixel-art swim stroke
+    const leftForward = phase === 0 || phase === 1;
+    const rightForward = phase === 2 || phase === 3;
+    if (isSide) {
+      const strokeOffset = phase === 0 ? 2 : phase === 2 ? -1 : 1;
+      const armX = cx + strokeOffset * faceX;
+      set(armX, torsoTop, PALETTE.tunicLight);
+      set(armX + faceX, torsoTop, PALETTE.skin);
+    } else {
+      const leftArmY = torsoTop + (leftForward ? -1 : 1);
+      const rightArmY = torsoTop + (rightForward ? -1 : 1);
+      const leftExtend = leftForward ? 2 : 1;
+      const rightExtend = rightForward ? 2 : 1;
+      set(torsoLeft - 1, leftArmY, PALETTE.tunicLight);
+      set(torsoLeft - leftExtend, leftArmY, PALETTE.skin);
+      set(torsoLeft + torsoW, rightArmY, PALETTE.tunicDark);
+      set(torsoLeft + torsoW + rightExtend - 1, rightArmY, PALETTE.skinShade);
+    }
   } else {
-    const leftArmY = torsoTop + armReachY + (armSwing > 0 ? 1 : 0);
-    const rightArmY = torsoTop + armReachY + (armSwing < 0 ? 1 : 0);
-    set(torsoLeft - 1, leftArmY, PALETTE.tunicLight);
-    set(torsoLeft - 1, leftArmY + 1, PALETTE.skin);
-    set(torsoLeft + torsoW, rightArmY, PALETTE.tunicDark);
-    set(torsoLeft + torsoW, rightArmY + 1, PALETTE.skinShade);
+    const armReachY = motion === 'climbUp' ? -1 : 0;
+    const armSwing =
+      motion === 'walk' || motion === 'climbUp'
+        ? phase === 0
+          ? 1
+          : phase === 2
+          ? -1
+          : 0
+        : 0;
+
+    if (isSide) {
+      const armX = cx + armSwing * faceX;
+      set(armX, torsoTop + 1 + armReachY, PALETTE.tunicLight);
+      set(armX, torsoTop + 2 + armReachY, PALETTE.skin);
+    } else {
+      const leftArmY = torsoTop + armReachY + (armSwing > 0 ? 1 : 0);
+      const rightArmY = torsoTop + armReachY + (armSwing < 0 ? 1 : 0);
+      set(torsoLeft - 1, leftArmY, PALETTE.tunicLight);
+      set(torsoLeft - 1, leftArmY + 1, PALETTE.skin);
+      set(torsoLeft + torsoW, rightArmY, PALETTE.tunicDark);
+      set(torsoLeft + torsoW, rightArmY + 1, PALETTE.skinShade);
+    }
   }
 
   // 4. Head & Hair
@@ -213,12 +266,17 @@ function paintCharacterFrame(
       set(earX, headTop + 2, PALETTE.skinShade);
     }
   } else {
-    // Face
     fillRect(set, headLeft, headTop + 1, headW, 3, PALETTE.skin);
     set(headLeft + headW - 1, headTop + 2, PALETTE.skinShade);
-    // Hair
     fillRect(set, headLeft, headTop, headW, 2, PALETTE.hairDark);
-    fillRect(set, headLeft + 1, headTop, Math.max(2, headW - 2), 1, PALETTE.hairLight);
+    fillRect(
+      set,
+      headLeft + 1,
+      headTop,
+      Math.max(2, headW - 2),
+      1,
+      PALETTE.hairLight
+    );
 
     if (isSide) {
       const backHairX = faceX > 0 ? headLeft : headLeft + headW - 1;
@@ -235,9 +293,10 @@ function paintCharacterFrame(
     }
   }
 
-  // 5. Crisp 1px silhouette outline (subtle dark slate, never heavy blob)
-  const outlined: Array<Array<string | null>> = Array.from({ length: SPRITE_HEIGHT }, (_, y) =>
-    [...grid[y]]
+  // 5. Crisp 1px silhouette outline
+  const outlined: Array<Array<string | null>> = Array.from(
+    { length: SPRITE_HEIGHT },
+    (_, y) => [...grid[y]]
   );
   const dirs = [
     [1, 0],
@@ -287,11 +346,18 @@ export class CharacterSpriteSheet {
   private readonly cache = new Map<string, HTMLCanvasElement[]>();
 
   constructor() {
-    const motions: CharacterMotion[] = ['idle', 'walk', 'climbUp', 'climbDown'];
+    const motions: CharacterMotion[] = [
+      'idle',
+      'walk',
+      'climbUp',
+      'climbDown',
+      'swimIdle',
+      'swimMove',
+    ];
     for (let d = 0; d < 8; d++) {
       const dir = d as Direction8;
       for (const motion of motions) {
-        const count = motion === 'idle' ? 2 : 4;
+        const count = motion === 'idle' || motion === 'swimIdle' ? 2 : 4;
         const frames: HTMLCanvasElement[] = [];
         for (let i = 0; i < count; i++) {
           frames.push(paintCharacterFrame(dir, motion, i));
@@ -309,6 +375,14 @@ export class CharacterSpriteSheet {
     const frames = this.cache.get(`${dir}:${motion}`)!;
     if (motion === 'idle') {
       const idx = Math.floor(animTimeSeconds * 1.8) % frames.length;
+      return frames[idx];
+    }
+    if (motion === 'swimIdle') {
+      const idx = Math.floor(animTimeSeconds * 2.4) % frames.length;
+      return frames[idx];
+    }
+    if (motion === 'swimMove') {
+      const idx = Math.floor(animTimeSeconds * 7.2) % frames.length;
       return frames[idx];
     }
     const fps = motion === 'walk' ? 8 : 9;
