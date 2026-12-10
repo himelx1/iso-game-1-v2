@@ -34,24 +34,24 @@ export function OpeningSequence({ onComplete }: OpeningSequenceProps) {
   const [fadingOut, setFadingOut] = useState(false);
 
   useEffect(() => {
-    // Stage 1 ("Iso life"): hold ~1.6s, then fade briefly into Stage 2
+    // Stage 1 ("Iso life"): 4.5s total
     const fadeTitleTimer = window.setTimeout(() => {
       setFadingOut(true);
-    }, 1550);
+    }, 4250);
 
     const switchToStudioTimer = window.setTimeout(() => {
       setStage('studio');
       setFadingOut(false);
-    }, 1800);
+    }, 4500);
 
-    // Stage 2 ("Eight"): hold ~1.6s, then fade briefly into Stage 3
+    // Stage 2 ("Eight"): 4.5s total
     const fadeStudioTimer = window.setTimeout(() => {
       setFadingOut(true);
-    }, 3350);
+    }, 8750);
 
     const finishTimer = window.setTimeout(() => {
       onComplete();
-    }, 3600);
+    }, 9000);
 
     return () => {
       window.clearTimeout(fadeTitleTimer);
