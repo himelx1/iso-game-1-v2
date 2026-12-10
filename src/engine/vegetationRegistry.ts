@@ -1,0 +1,219 @@
+import {
+  Biome,
+  CHUNK_SIZE,
+  TREE_HEIGHT,
+  TREE_WIDTH,
+  TreeType,
+} from '../types/world';
+import { getTreeImage, TerrainAssets } from './assets';
+import { BiomeGenerator } from './biomeGenerator';
+import { ElevationGenerator } from './elevationGenerator';
+import { DEFAULT_TREE_CONFIG, TreeGenerator } from './treeGenerator';
+
+/**
+ * Exact trunk/root ground-contact pixel inside the 31x43 grass tree sprite.
+ */
+export const GRASS_TREE_ANCHOR_X = TREE_WIDTH / 2;
+export const GRASS_TREE_ANCHOR_Y = 41;
+
+export interface VegetationSpriteSpec {
+  image: HTMLImageElement;
+  width: number;
+  height: number;
+  anchorX: number;
+  anchorY: number;
+  blocksMovement: boolean;
+}
+
+export interface BiomeVegetationGenerator {
+  generateChunkVegetation(
+    chunkX: number,
+    chunkY: number,
+    chunkBiomes?: Uint8Array
+  ): Uint8Array;
+  getVegetationAt(worldX: number, worldY: number): number;
+}
+
+export interface BiomeVegetationConfig {
+  biome: Biome;
+  id: string;
+  blocksMovement: (variantId: number) => boolean;
+  getSpriteSpec: (
+    assets: TerrainAssets,
+    variantId: number
+  ) => VegetationSpriteSpec | null;
+  createGenerator: (
+    worldSeed: number,
+    biomeGen: BiomeGenerator,
+    elevationGen: ElevationGenerator
+  ) => BiomeVegetationGenerator;
+}
+
+/**
+ * Biome-keyed vegetation registration system.
+ * Each biome independently registers (or omits) its own vegetation generator,
+ * assets, anchor geometry, and collision rules. Unregistered biomes produce no
+ * vegetation by default.
+ */
+export class VegetationRegistry {
+  private readonly configs = new Map<Biome, BiomeVegetationConfig>();
+
+  register(config: BiomeVegetationConfig): this {
+    this.configs.set(config.biome, config);
+    return this;
+  }
+
+  unregister(biome: Biome): this {
+    this.configs.delete(biome);
+    return this;
+  }
+
+  getConfig(biome: Biome): BiomeVegetationConfig | undefined {
+    return this.configs.get(biome);
+  }
+
+  isRegistered(biome: Biome): boolean {
+    return this.configs.has(biome);
+  }
+
+  getRegisteredBiomes(): Biome[] {
+    return Array.from(this.configs.keys());
+  }
+
+  getSpriteSpec(
+    assets: TerrainAssets,
+    biome: Biome,
+    variantId: number
+  ): VegetationSpriteSpec | null {
+    if (variantId === 0) return null;
+    const config = this.configs.get(biome);
+    if (!config) return null;
+    return config.getSpriteSpec(assets, variantId);
+  }
+
+  blocksMovement(biome: Biome, variantId: number): boolean {
+    if (variantId === 0) return false;
+    const config = this.configs.get(biome);
+    if (!config) return false;
+    return config.blocksMovement(variantId);
+  }
+}
+
+export const GRASS_VEGETATION_CONFIG: BiomeVegetationConfig = {
+  biome: Biome.Grass,
+  id: 'grass-trees',
+  blocksMovement: (variantId: number) => variantId !== TreeType.None,
+  getSpriteSpec: (assets: TerrainAssets, variantId: number) => {
+    const image = getTreeImage(assets, variantId as TreeType);
+    if (!image) return null;
+    return {
+      image,
+      width: TREE_WIDTH,
+      height: TREE_HEIGHT,
+      anchorX: GRASS_TREE_ANCHOR_X,
+      anchorY: GRASS_TREE_ANCHOR_Y,
+      blocksMovement: true,
+    };
+  },
+  createGenerator: (
+    worldSeed: number,
+    biomeGen: BiomeGenerator,
+    elevationGen: ElevationGenerator
+  ) => new TreeGenerator(worldSeed, biomeGen, elevationGen, DEFAULT_TREE_CONFIG),
+};
+
+/**
+ * Default world vegetation registry:
+ * - Grass: existing Green/Yellow/Red trees with original density, spacing, and color rules.
+ * - Snow: no vegetation registered.
+ * - Desert: no vegetation registered.
+ * - Stone: no vegetation registered.
+ */
+export const DEFAULT_VEGETATION_REGISTRY = new VegetationRegistry().register(
+  GRASS_VEGETATION_CONFIG
+);
+
+/**
+ * Coordinates per-biome vegetation generation for a specific world instance,
+ * ensuring each registered vegetation module only populates tiles belonging to
+ * its own biome and unregistered biomes produce zero vegetation.
+ */
+export class BiomeVegetationCoordinator {
+  readonly registry: VegetationRegistry;
+  private readonly biomeGen: BiomeGenerator;
+  private readonly generators = new Map<Biome, BiomeVegetationGenerator>();
+
+  constructor(
+    worldSeed: number,
+    biomeGen: BiomeGenerator,
+    elevationGen: ElevationGenerator,
+    registry: VegetationRegistry = DEFAULT_VEGETATION_REGISTRY
+  ) {
+    this.registry = registry;
+    this.biomeGen = biomeGen;
+
+    for (const biome of registry.getRegisteredBiomes()) {
+      const config = registry.getConfig(biome);
+      if (config) {
+        this.generators.set(
+          biome,
+          config.createGenerator(worldSeed, biomeGen, elevationGen)
+        );
+      }
+    }
+  }
+
+  generateChunkVegetation(
+    chunkX: number,
+    chunkY: number,
+    chunkBiomes: Uint8Array
+  ): Uint8Array {
+    const result = new Uint8Array(CHUNK_SIZE * CHUNK_SIZE);
+    if (this.generators.size === 0) {
+      return result;
+    }
+
+    // Track which registered biomes actually appear in this chunk
+    const presentRegistered = new Set<Biome>();
+    for (let i = 0; i < chunkBiomes.length; i++) {
+      const b = chunkBiomes[i] as Biome;
+      if (this.generators.has(b)) {
+        presentRegistered.add(b);
+      }
+    }
+
+    if (presentRegistered.size === 0) {
+      return result;
+    }
+
+    for (const biome of presentRegistered) {
+      const generator = this.generators.get(biome);
+      if (!generator) continue;
+      const biomeVeg = generator.generateChunkVegetation(
+        chunkX,
+        chunkY,
+        chunkBiomes
+      );
+      for (let i = 0; i < result.length; i++) {
+        if (chunkBiomes[i] === biome && biomeVeg[i] !== 0) {
+          result[i] = biomeVeg[i];
+        }
+      }
+    }
+
+    return result;
+  }
+
+  getVegetationAt(worldX: number, worldY: number): number {
+    const biome = this.biomeGen.getBiomeAt(worldX, worldY);
+    const generator = this.generators.get(biome);
+    if (!generator) {
+      return 0;
+    }
+    return generator.getVegetationAt(worldX, worldY);
+  }
+
+  isBlocked(biome: Biome, variantId: number): boolean {
+    return this.registry.blocksMovement(biome, variantId);
+  }
+}

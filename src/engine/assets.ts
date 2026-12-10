@@ -1,0 +1,258 @@
+import { Biome, TreeType } from '../types/world';
+
+export const GRASS_TILE_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/grassbiometile.png';
+export const SNOW_TILE_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/snowbiometile.png';
+export const DESERT_TILE_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/tiledesertbiome.png';
+export const STONE_TILE_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/stonebiometile.png';
+
+export const RED_TREE_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/tree1normalbiomeredcolour.png';
+export const GREEN_TREE_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/tree1normalbiomegreencolour.png';
+export const YELLOW_TREE_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/tree1mormalbiomeyellowcolour.png';
+
+export interface BiomeSidePalette {
+  leftLip: string;
+  rightLip: string;
+  leftBody: string;
+  rightBody: string;
+  rimHighlight: string;
+  rimShade: string;
+  cliffCrease: string;
+  cornerEdge: string;
+}
+
+export interface TerrainAssets {
+  grassImage: HTMLImageElement;
+  snowImage: HTMLImageElement;
+  desertImage: HTMLImageElement;
+  stoneImage: HTMLImageElement;
+  greenTreeImage: HTMLImageElement;
+  yellowTreeImage: HTMLImageElement;
+  redTreeImage: HTMLImageElement;
+  grassSide: BiomeSidePalette;
+  snowSide: BiomeSidePalette;
+  desertSide: BiomeSidePalette;
+  stoneSide: BiomeSidePalette;
+  loaded: boolean;
+}
+
+const DEFAULT_GRASS_SIDE: BiomeSidePalette = {
+  leftLip: '#348d4a',
+  rightLip: '#275942',
+  leftBody: '#874d44',
+  rightBody: '#623934',
+  rimHighlight: '#85df6d',
+  rimShade: '#2c7640',
+  cliffCrease: 'rgba(24, 30, 34, 0.36)',
+  cornerEdge: '#3d2427',
+};
+
+const DEFAULT_SNOW_SIDE: BiomeSidePalette = {
+  leftLip: '#d2e3eb',
+  rightLip: '#aabfd5',
+  leftBody: '#845340',
+  rightBody: '#623b33',
+  rimHighlight: '#ffffff',
+  rimShade: '#97b0c8',
+  cliffCrease: 'rgba(28, 38, 52, 0.34)',
+  cornerEdge: '#3d2527',
+};
+
+const DEFAULT_DESERT_SIDE: BiomeSidePalette = {
+  leftLip: '#eec484',
+  rightLip: '#bf8e73',
+  leftBody: '#8a5046',
+  rightBody: '#683b36',
+  rimHighlight: '#fce9b3',
+  rimShade: '#cca871',
+  cliffCrease: 'rgba(34, 24, 20, 0.34)',
+  cornerEdge: '#452827',
+};
+
+const DEFAULT_STONE_SIDE: BiomeSidePalette = {
+  leftLip: '#6b747c',
+  rightLip: '#4a5460',
+  leftBody: '#874d44',
+  rightBody: '#623934',
+  rimHighlight: '#a5abb0',
+  rimShade: '#5c646b',
+  cliffCrease: 'rgba(20, 24, 30, 0.38)',
+  cornerEdge: '#361e20',
+};
+
+function rgbToHex(r: number, g: number, b: number): string {
+  const toHex = (n: number) =>
+    Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, '0');
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+function shadeHex(r: number, g: number, b: number, factor: number): string {
+  return rgbToHex(r * factor, g * factor, b * factor);
+}
+
+function liftHex(r: number, g: number, b: number, amount: number): string {
+  return rgbToHex(r + (255 - r) * amount, g + (255 - g) * amount, b + (255 - b) * amount);
+}
+
+/**
+ * Samples pixel colors directly from the unmodified loaded tile image using
+ * an offscreen read-only canvas without altering the original image asset.
+ */
+function sampleSidePaletteFromImage(
+  img: HTMLImageElement,
+  fallback: BiomeSidePalette
+): BiomeSidePalette {
+  try {
+    const w = img.naturalWidth || 32;
+    const h = img.naturalHeight || 32;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return fallback;
+    ctx.drawImage(img, 0, 0);
+    const data = ctx.getImageData(0, 0, w, h).data;
+
+    const getPixel = (x: number, y: number): [number, number, number, number] => {
+      const idx = (y * w + x) * 4;
+      return [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
+    };
+
+    const [topR, topG, topB, topA] = getPixel(Math.floor(w * 0.48), Math.floor(h * 0.25));
+    if (topA === 0) return fallback;
+
+    const [leftLipR, leftLipG, leftLipB, leftLipA] = getPixel(8, Math.min(h - 1, 15));
+    const [rightLipR, rightLipG, rightLipB, rightLipA] = getPixel(23, Math.min(h - 1, 15));
+    const [leftBodyR, leftBodyG, leftBodyB, leftBodyA] = getPixel(8, Math.min(h - 1, 24));
+    const [rightBodyR, rightBodyG, rightBodyB, rightBodyA] = getPixel(23, Math.min(h - 1, 24));
+    const [edgeR, edgeG, edgeB, edgeA] = getPixel(0, Math.min(h - 1, 18));
+
+    const leftLip =
+      leftLipA > 200 ? rgbToHex(leftLipR, leftLipG, leftLipB) : shadeHex(topR, topG, topB, 0.72);
+    const rightLip =
+      rightLipA > 200 ? rgbToHex(rightLipR, rightLipG, rightLipB) : shadeHex(topR, topG, topB, 0.52);
+
+    const leftBody =
+      leftBodyA > 200 ? rgbToHex(leftBodyR, leftBodyG, leftBodyB) : shadeHex(topR, topG, topB, 0.56);
+    const rightBody =
+      rightBodyA > 200 ? rgbToHex(rightBodyR, rightBodyG, rightBodyB) : shadeHex(topR, topG, topB, 0.42);
+    const cornerEdge =
+      edgeA > 200 ? rgbToHex(edgeR, edgeG, edgeB) : fallback.cornerEdge;
+
+    return {
+      leftLip,
+      rightLip,
+      leftBody,
+      rightBody,
+      rimHighlight: liftHex(topR, topG, topB, 0.22),
+      rimShade:
+        leftLipA > 200 ? shadeHex(leftLipR, leftLipG, leftLipB, 0.86) : shadeHex(topR, topG, topB, 0.65),
+      cliffCrease: fallback.cliffCrease,
+      cornerEdge,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+function loadSingleImage(url: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.decoding = 'async';
+    img.onload = () => resolve(img);
+    img.onerror = (err) => reject(err);
+    img.src = url;
+  });
+}
+
+let cachedPromise: Promise<TerrainAssets> | null = null;
+let cachedAssets: TerrainAssets | null = null;
+
+/**
+ * Loads all supplied biome terrain and vegetation images once and caches them for reuse.
+ */
+export function loadTerrainAssets(): Promise<TerrainAssets> {
+  if (cachedAssets) {
+    return Promise.resolve(cachedAssets);
+  }
+  if (!cachedPromise) {
+    cachedPromise = Promise.all([
+      loadSingleImage(GRASS_TILE_URL),
+      loadSingleImage(SNOW_TILE_URL),
+      loadSingleImage(DESERT_TILE_URL),
+      loadSingleImage(STONE_TILE_URL),
+      loadSingleImage(GREEN_TREE_URL),
+      loadSingleImage(YELLOW_TREE_URL),
+      loadSingleImage(RED_TREE_URL),
+    ]).then(
+      ([
+        grassImage,
+        snowImage,
+        desertImage,
+        stoneImage,
+        greenTreeImage,
+        yellowTreeImage,
+        redTreeImage,
+      ]) => {
+        cachedAssets = {
+          grassImage,
+          snowImage,
+          desertImage,
+          stoneImage,
+          greenTreeImage,
+          yellowTreeImage,
+          redTreeImage,
+          grassSide: sampleSidePaletteFromImage(grassImage, DEFAULT_GRASS_SIDE),
+          snowSide: sampleSidePaletteFromImage(snowImage, DEFAULT_SNOW_SIDE),
+          desertSide: sampleSidePaletteFromImage(desertImage, DEFAULT_DESERT_SIDE),
+          stoneSide: sampleSidePaletteFromImage(stoneImage, DEFAULT_STONE_SIDE),
+          loaded: true,
+        };
+        return cachedAssets;
+      }
+    );
+  }
+  return cachedPromise;
+}
+
+export function getBiomeTileImage(assets: TerrainAssets, biome: Biome): HTMLImageElement {
+  switch (biome) {
+    case Biome.Snow:
+      return assets.snowImage;
+    case Biome.Desert:
+      return assets.desertImage;
+    case Biome.Stone:
+      return assets.stoneImage;
+    case Biome.Grass:
+    default:
+      return assets.grassImage;
+  }
+}
+
+export function getBiomeSidePalette(assets: TerrainAssets, biome: Biome): BiomeSidePalette {
+  switch (biome) {
+    case Biome.Snow:
+      return assets.snowSide;
+    case Biome.Desert:
+      return assets.desertSide;
+    case Biome.Stone:
+      return assets.stoneSide;
+    case Biome.Grass:
+    default:
+      return assets.grassSide;
+  }
+}
+
+export function getTreeImage(assets: TerrainAssets, treeType: TreeType): HTMLImageElement | null {
+  if (treeType === TreeType.Green) return assets.greenTreeImage;
+  if (treeType === TreeType.Yellow) return assets.yellowTreeImage;
+  if (treeType === TreeType.Red) return assets.redTreeImage;
+  return null;
+}

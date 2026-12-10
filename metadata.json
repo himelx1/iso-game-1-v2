@@ -1,0 +1,6 @@
+{
+  "name": "IsoTerra — Infinite Isometric World Generator",
+  "description": "Mobile-first infinite procedural isometric pixel-art world generator with grass, snow, desert, and stone biomes, multi-level terrain elevation, chunk streaming, animated 8-direction character, and A* pathfinding.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
