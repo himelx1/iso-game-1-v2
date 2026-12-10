@@ -4,7 +4,7 @@ import { IsometricCamera } from '../engine/camera';
 import { ChunkManager } from '../engine/chunkManager';
 import { worldToTileCenterScreen } from '../engine/projection';
 import { renderIsometricWorld } from '../engine/renderer';
-
+import { createPrng, deriveStreamSeed } from '../engine/seed';
 import { CURRENT_WORLD_GEN_VERSION } from '../types/world';
 
 interface WorldPreviewCanvasProps {
@@ -15,11 +15,16 @@ interface WorldPreviewCanvasProps {
 export function WorldPreviewCanvas({ seed, assets }: WorldPreviewCanvasProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const chunkManagerRef = useRef<ChunkManager | null>(null);
+  const originRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
 
   useEffect(() => {
+    const rng = createPrng(deriveStreamSeed(seed, 0x3a91c7d5));
+    const startX = Math.round((rng() - 0.5) * 400);
+    const startY = Math.round((rng() - 0.5) * 400);
+    originRef.current = { x: startX, y: startY };
+
     const manager = new ChunkManager(seed, CURRENT_WORLD_GEN_VERSION);
-    // Lightweight preview: preload only immediate 3x3 chunks around origin
-    manager.preloadAround(0, 0, 1);
+    manager.preloadAround(startX, startY, 1);
     chunkManagerRef.current = manager;
   }, [seed]);
 
@@ -30,14 +35,12 @@ export function WorldPreviewCanvas({ seed, assets }: WorldPreviewCanvasProps) {
     if (!ctx) return;
 
     const camera = new IsometricCamera();
-    camera.setZoom(2.5);
-
     const prefersReducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     let rafId = 0;
-    let startTime = performance.now();
+    const startTime = performance.now();
 
     const resizeAndRender = (now: number) => {
       const rect = canvas.getBoundingClientRect();
@@ -53,15 +56,15 @@ export function WorldPreviewCanvas({ seed, assets }: WorldPreviewCanvasProps) {
       const manager = chunkManagerRef.current;
       if (manager) {
         const elapsed = prefersReducedMotion ? 0 : (now - startTime) * 0.001;
-        // Slowly glide camera across broad generated plateaus and biome borders
-        const focusX = Math.sin(elapsed * 0.045) * 90;
-        const focusY = Math.cos(elapsed * 0.035) * 90;
-        manager.updateAroundPlayer(focusX, focusY, 0, 0, 1);
-        const z = manager.getElevationAt(Math.round(focusX), Math.round(focusY));
-        const target = worldToTileCenterScreen(focusX, focusY, z);
+        const { x: ox, y: oy } = originRef.current;
+        const focusX = ox + elapsed * 2.1;
+        const focusY = oy + elapsed * 1.15 + Math.sin(elapsed * 0.07) * 24;
+
+        manager.updateAroundPlayer(focusX, focusY, 1, 0.5, 2);
+        const target = worldToTileCenterScreen(focusX, focusY, 1);
         camera.x = target.x;
         camera.y = target.y;
-        camera.setZoom(rect.width < 420 ? 1.25 : 1.5);
+        camera.setZoom(rect.width < 480 ? 1.5 : 1.75);
 
         renderIsometricWorld(
           ctx,
@@ -86,22 +89,12 @@ export function WorldPreviewCanvas({ seed, assets }: WorldPreviewCanvasProps) {
   }, [assets, seed]);
 
   return (
-    <div className="relative w-full h-56 sm:h-64 lg:h-72 overflow-hidden rounded-xl border border-slate-700/60 bg-[#111921]">
-      <canvas
-        ref={canvasRef}
-        className="block w-full h-full pixelated"
-        aria-label={`Live procedural isometric terrain preview for seed ${seed}`}
-      />
-      {!assets && (
-        <div className="absolute inset-0 flex items-center justify-center text-sm text-slate-400">
-          Loading terrain tiles...
-        </div>
-      )}
-      <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-[#0b1117]/90 via-[#0b1117]/40 to-transparent" />
-      <div className="pointer-events-none absolute bottom-3 left-3.5 right-3.5 flex items-center justify-between text-xs text-slate-200">
-        <span className="font-medium tracking-wide">Live Procedural Preview</span>
-        <span className="font-mono text-slate-300">Seed {seed}</span>
-      </div>
+    <div
+      className="fixed inset-0 z-0 overflow-hidden bg-[#141A1E] pointer-events-none select-none"
+      aria-hidden="true"
+    >
+      <canvas ref={canvasRef} className="block w-full h-full pixelated" />
+      <div className="absolute inset-0 bg-[#0d1317]/25" />
     </div>
   );
 }

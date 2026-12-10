@@ -5,6 +5,8 @@
     --font-display: 'Outfit', system-ui, sans-serif;
     --font-sans: 'Plus Jakarta Sans', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+    --font-pixel-title: 'Press Start 2P', monospace;
+    --font-pixel: 'Silkscreen', monospace;
   }
 
   html,
@@ -31,4 +33,171 @@
 .pixelated {
   image-rendering: pixelated;
   image-rendering: crisp-edges;
+}
+
+.font-pixel-title {
+  font-family: var(--font-pixel-title);
+  letter-spacing: 0.04em;
+}
+
+.font-pixel {
+  font-family: var(--font-pixel);
+  letter-spacing: 0.02em;
+}
+
+/* Crisp pixel-art UI frames, inputs, and beveled controls (strictly border-radius: 0) */
+.pixel-panel {
+  border-radius: 0;
+  background-color: rgba(20, 26, 30, 0.86);
+  border: 2px solid #0b0f12;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.12),
+    inset -2px -2px 0 rgba(0, 0, 0, 0.55),
+    0 4px 0 rgba(7, 10, 13, 0.72);
+}
+
+.pixel-subpanel {
+  border-radius: 0;
+  background-color: rgba(14, 19, 23, 0.78);
+  border: 2px solid #0b0f12;
+  box-shadow:
+    inset 2px 2px 0 rgba(0, 0, 0, 0.45),
+    inset -2px -2px 0 rgba(255, 255, 255, 0.06);
+}
+
+.pixel-input {
+  border-radius: 0;
+  background-color: #0e1418;
+  border: 2px solid #090d10;
+  box-shadow:
+    inset 2px 2px 0 rgba(0, 0, 0, 0.65),
+    inset -2px -2px 0 rgba(255, 255, 255, 0.08);
+  transition: border-color 80ms steps(2);
+}
+
+.pixel-input:focus {
+  outline: none;
+  border-color: #74d15b;
+  box-shadow:
+    inset 2px 2px 0 rgba(0, 0, 0, 0.65),
+    0 0 0 2px rgba(116, 209, 91, 0.25);
+}
+
+.pixel-btn {
+  border-radius: 0;
+  border: 2px solid #0b0f12;
+  background-color: #2b3842;
+  color: #eef3f7;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.22),
+    inset -2px -2px 0 rgba(0, 0, 0, 0.45),
+    0 3px 0 #090d10;
+  transition: transform 60ms steps(2), background-color 80ms steps(2), box-shadow 60ms steps(2);
+}
+
+.pixel-btn:hover:not(:disabled) {
+  background-color: #364652;
+}
+
+.pixel-btn:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow:
+    inset 2px 2px 0 rgba(0, 0, 0, 0.35),
+    inset -2px -2px 0 rgba(255, 255, 255, 0.14),
+    0 1px 0 #090d10;
+}
+
+.pixel-btn-primary {
+  border-radius: 0;
+  border: 2px solid #0b160c;
+  background-color: #5ec148;
+  color: #0c1b0d;
+  box-shadow:
+    inset 2px 2px 0 #94ea7f,
+    inset -2px -2px 0 #398329,
+    0 4px 0 #0b160c;
+  transition: transform 60ms steps(2), background-color 80ms steps(2), box-shadow 60ms steps(2);
+}
+
+.pixel-btn-primary:hover:not(:disabled) {
+  background-color: #6ed157;
+}
+
+.pixel-btn-primary:active:not(:disabled) {
+  transform: translateY(2px);
+  box-shadow:
+    inset 2px 2px 0 #398329,
+    inset -2px -2px 0 #94ea7f,
+    0 2px 0 #0b160c;
+}
+
+.pixel-tab {
+  border-radius: 0;
+  border: 2px solid #0b0f12;
+  background-color: #1b2329;
+  color: #9aa9b5;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.08),
+    inset -2px -2px 0 rgba(0, 0, 0, 0.45);
+  transition: background-color 80ms steps(2), color 80ms steps(2);
+}
+
+.pixel-tab:hover:not([aria-selected='true']) {
+  background-color: #242f37;
+  color: #d6e1e9;
+}
+
+.pixel-tab[aria-selected='true'] {
+  background-color: #31414d;
+  color: #ffffff;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.22),
+    inset -2px -2px 0 rgba(0, 0, 0, 0.38);
+}
+
+.pixel-menu {
+  border-radius: 0;
+  background-color: #182026;
+  border: 2px solid #080c0f;
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.14),
+    inset -2px -2px 0 rgba(0, 0, 0, 0.55),
+    4px 4px 0 rgba(6, 9, 12, 0.78);
+}
+
+.pixel-dither-bg {
+  background-color: #141a1e;
+  background-image:
+    radial-gradient(rgba(120, 175, 130, 0.06) 1px, transparent 0),
+    radial-gradient(rgba(0, 0, 0, 0.28) 1px, transparent 0);
+  background-size: 4px 4px;
+  background-position: 0 0, 2px 2px;
+}
+
+@keyframes pixel-float {
+  0% {
+    transform: translateY(0px);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.45;
+  }
+  80% {
+    opacity: 0.35;
+  }
+  100% {
+    transform: translateY(-48px);
+    opacity: 0;
+  }
+}
+
+.pixel-particle {
+  animation: pixel-float linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pixel-particle {
+    animation: none;
+    opacity: 0.2;
+  }
 }
