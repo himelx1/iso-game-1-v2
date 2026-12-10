@@ -16,6 +16,27 @@ export const GREEN_TREE_URL =
 export const YELLOW_TREE_URL =
   'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/tree1mormalbiomeyellowcolour.png';
 
+export const GREEN_TREE_HIGHLIGHTED_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/Tree/tree1-gressbiome-highlighet-greentree.png';
+export const YELLOW_TREE_HIGHLIGHTED_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/Tree/tree1-gressbiome-highlighet-yellowtree.png';
+export const RED_TREE_HIGHLIGHTED_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/Tree/tree1-gressbiome-highlighet-redtree.png';
+
+export type TreeModelId = 'tree1' | (string & {});
+export type TreeBiomeId = 'grass' | 'snow' | 'desert' | 'stone' | (string & {});
+export type TreeColorId = 'green' | 'yellow' | 'red' | (string & {});
+
+export interface TreeVariantSpritePair {
+  normal: HTMLImageElement;
+  highlighted: HTMLImageElement;
+}
+
+export type TreeAssetRegistry = Record<
+  TreeModelId,
+  Partial<Record<TreeBiomeId, Partial<Record<TreeColorId, TreeVariantSpritePair>>>>
+>;
+
 export interface BiomeSidePalette {
   leftLip: string;
   rightLip: string;
@@ -35,6 +56,10 @@ export interface TerrainAssets {
   greenTreeImage: HTMLImageElement;
   yellowTreeImage: HTMLImageElement;
   redTreeImage: HTMLImageElement;
+  greenTreeHighlightedImage: HTMLImageElement;
+  yellowTreeHighlightedImage: HTMLImageElement;
+  redTreeHighlightedImage: HTMLImageElement;
+  trees: TreeAssetRegistry;
   grassSide: BiomeSidePalette;
   snowSide: BiomeSidePalette;
   desertSide: BiomeSidePalette;
@@ -191,6 +216,9 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
       loadSingleImage(GREEN_TREE_URL),
       loadSingleImage(YELLOW_TREE_URL),
       loadSingleImage(RED_TREE_URL),
+      loadSingleImage(GREEN_TREE_HIGHLIGHTED_URL),
+      loadSingleImage(YELLOW_TREE_HIGHLIGHTED_URL),
+      loadSingleImage(RED_TREE_HIGHLIGHTED_URL),
     ]).then(
       ([
         grassImage,
@@ -200,7 +228,29 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
         greenTreeImage,
         yellowTreeImage,
         redTreeImage,
+        greenTreeHighlightedImage,
+        yellowTreeHighlightedImage,
+        redTreeHighlightedImage,
       ]) => {
+        const trees: TreeAssetRegistry = {
+          tree1: {
+            grass: {
+              green: {
+                normal: greenTreeImage,
+                highlighted: greenTreeHighlightedImage,
+              },
+              yellow: {
+                normal: yellowTreeImage,
+                highlighted: yellowTreeHighlightedImage,
+              },
+              red: {
+                normal: redTreeImage,
+                highlighted: redTreeHighlightedImage,
+              },
+            },
+          },
+        };
+
         cachedAssets = {
           grassImage,
           snowImage,
@@ -209,6 +259,10 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
           greenTreeImage,
           yellowTreeImage,
           redTreeImage,
+          greenTreeHighlightedImage,
+          yellowTreeHighlightedImage,
+          redTreeHighlightedImage,
+          trees,
           grassSide: sampleSidePaletteFromImage(grassImage, DEFAULT_GRASS_SIDE),
           snowSide: sampleSidePaletteFromImage(snowImage, DEFAULT_SNOW_SIDE),
           desertSide: sampleSidePaletteFromImage(desertImage, DEFAULT_DESERT_SIDE),
@@ -250,9 +304,46 @@ export function getBiomeSidePalette(assets: TerrainAssets, biome: Biome): BiomeS
   }
 }
 
-export function getTreeImage(assets: TerrainAssets, treeType: TreeType): HTMLImageElement | null {
-  if (treeType === TreeType.Green) return assets.greenTreeImage;
-  if (treeType === TreeType.Yellow) return assets.yellowTreeImage;
-  if (treeType === TreeType.Red) return assets.redTreeImage;
+export function biomeToTreeBiomeId(biome: Biome): TreeBiomeId {
+  switch (biome) {
+    case Biome.Snow:
+      return 'snow';
+    case Biome.Desert:
+      return 'desert';
+    case Biome.Stone:
+      return 'stone';
+    case Biome.Grass:
+    default:
+      return 'grass';
+  }
+}
+
+export function treeTypeToColorId(treeType: TreeType): TreeColorId | null {
+  if (treeType === TreeType.Green) return 'green';
+  if (treeType === TreeType.Yellow) return 'yellow';
+  if (treeType === TreeType.Red) return 'red';
   return null;
+}
+
+export function getTreeSprite(
+  assets: TerrainAssets,
+  model: TreeModelId,
+  biome: Biome,
+  treeType: TreeType,
+  highlighted = false
+): HTMLImageElement | null {
+  const colorId = treeTypeToColorId(treeType);
+  if (!colorId) return null;
+  const biomeId = biomeToTreeBiomeId(biome);
+  const pair = assets.trees[model]?.[biomeId]?.[colorId];
+  if (!pair) return null;
+  return highlighted ? pair.highlighted : pair.normal;
+}
+
+export function getTreeImage(
+  assets: TerrainAssets,
+  treeType: TreeType,
+  highlighted = false
+): HTMLImageElement | null {
+  return getTreeSprite(assets, 'tree1', Biome.Grass, treeType, highlighted);
 }

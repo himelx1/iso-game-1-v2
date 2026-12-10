@@ -6,9 +6,13 @@ import { CharacterSpriteSheet } from '../engine/characterSprite';
 import { ChunkManager } from '../engine/chunkManager';
 import { PlayerController } from '../engine/playerController';
 import { pickTileAtScreen } from '../engine/projection';
-import { renderIsometricWorld, TargetHighlight } from '../engine/renderer';
+import {
+  pickTreeAtScreen,
+  renderIsometricWorld,
+  TargetHighlight,
+} from '../engine/renderer';
 import { saveWorldProgress } from '../storage/worldStore';
-import { LEGACY_WORLD_GEN_VERSION, WorldRecord } from '../types/world';
+import { GridPoint, LEGACY_WORLD_GEN_VERSION, WorldRecord } from '../types/world';
 
 interface WorldViewportProps {
   world: WorldRecord;
@@ -26,6 +30,9 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
   const playerRef = useRef<PlayerController | null>(null);
   const cameraRef = useRef<IsometricCamera | null>(null);
   const spritesRef = useRef<CharacterSpriteSheet | null>(null);
+  const assetsRef = useRef<TerrainAssets>(assets);
+  assetsRef.current = assets;
+  const highlightedTreeRef = useRef<GridPoint | null>(null);
   const lastSavedPosRef = useRef<{ x: number; y: number; z: number }>({
     x: world.playerX,
     y: world.playerY,
@@ -89,6 +96,7 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
     chunkManagerRef.current = manager;
     playerRef.current = player;
     cameraRef.current = camera;
+    highlightedTreeRef.current = null;
     lastSavedPosRef.current = { x: safeTile.x, y: safeTile.y, z: actualZ };
   }, [world]);
 
@@ -180,7 +188,8 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
           targetHighlight,
           player.animTime,
           tileOpacities.size > 0 ? tileOpacities : undefined,
-          dpr
+          dpr,
+          highlightedTreeRef.current
         );
       }
 
@@ -283,10 +292,45 @@ export function WorldViewport({ world, assets, onExit }: WorldViewportProps) {
               rect.width,
               rect.height
             );
-            const picked = pickTileAtScreen(logical.x, logical.y, (tx, ty) =>
-              manager.getElevationAt(tx, ty, true)
+            const sprites = spritesRef.current;
+            const charPayload = sprites
+              ? {
+                  worldX: player.worldX,
+                  worldY: player.worldY,
+                  worldZ: player.worldZ,
+                  sprite: sprites.getSprite(
+                    player.direction,
+                    player.motionState,
+                    player.animTime
+                  ),
+                  depthOrder: player.depthOrder,
+                  occlusionZ: player.occlusionZ,
+                  activeClimbTarget: player.activeClimbTarget,
+                }
+              : null;
+
+            const hitTree = pickTreeAtScreen(
+              logical.x,
+              logical.y,
+              camera,
+              rect.width,
+              rect.height,
+              manager,
+              assetsRef.current,
+              charPayload,
+              highlightedTreeRef.current
             );
-            player.setDestination(picked.x, picked.y, manager);
+
+            if (hitTree) {
+              highlightedTreeRef.current = hitTree;
+              player.setDestination(hitTree.x, hitTree.y, manager);
+            } else {
+              highlightedTreeRef.current = null;
+              const picked = pickTileAtScreen(logical.x, logical.y, (tx, ty) =>
+                manager.getElevationAt(tx, ty, true)
+              );
+              player.setDestination(picked.x, picked.y, manager);
+            }
           }
         }
       }

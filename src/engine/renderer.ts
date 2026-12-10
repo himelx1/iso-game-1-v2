@@ -6,6 +6,7 @@ import {
   TILE_WIDTH,
   TREE_HEIGHT,
   TREE_WIDTH,
+  TreeType,
 } from '../types/world';
 import {
   BiomeSidePalette,
@@ -15,7 +16,12 @@ import {
 } from './assets';
 import { IsometricCamera } from './camera';
 import { ChunkManager } from './chunkManager';
-import { screenToWorldPlane, worldToScreen } from './projection';
+import {
+  isPointInTileDiamond,
+  pickTileAtScreen,
+  screenToWorldPlane,
+  worldToScreen,
+} from './projection';
 
 export interface CharacterRenderPayload {
   worldX: number;
@@ -450,6 +456,302 @@ function applyRaisedTerrainOcclusion(
   ctx.restore();
 }
 
+const spriteAlphaCache = new WeakMap<
+  HTMLImageElement | HTMLCanvasElement,
+  { w: number; h: number; alpha: Uint8Array }
+>();
+
+function getSpriteAlphaMask(
+  source: HTMLImageElement | HTMLCanvasElement
+): { w: number; h: number; alpha: Uint8Array } | null {
+  const cached = spriteAlphaCache.get(source);
+  if (cached) return cached;
+
+  const w =
+    source instanceof HTMLImageElement
+      ? source.naturalWidth || source.width
+      : source.width;
+  const h =
+    source instanceof HTMLImageElement
+      ? source.naturalHeight || source.height
+      : source.height;
+  if (w <= 0 || h <= 0) return null;
+
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(source, 0, 0);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    const alpha = new Uint8Array(w * h);
+    for (let i = 0; i < alpha.length; i++) {
+      alpha[i] = data[i * 4 + 3];
+    }
+    const mask = { w, h, alpha };
+    spriteAlphaCache.set(source, mask);
+    return mask;
+  } catch {
+    return null;
+  }
+}
+
+function isOpaqueSpritePixel(
+  source: HTMLImageElement | HTMLCanvasElement,
+  drawX: number,
+  drawY: number,
+  logicalX: number,
+  logicalY: number
+): boolean {
+  const mask = getSpriteAlphaMask(source);
+  if (!mask) return true;
+  const px = Math.floor(logicalX - drawX);
+  const py = Math.floor(logicalY - drawY);
+  if (px < 0 || px >= mask.w || py < 0 || py >= mask.h) {
+    return false;
+  }
+  return mask.alpha[py * mask.w + px] > 0;
+}
+
+function isPointOccludedByRaisedTerrain(
+  logicalX: number,
+  logicalY: number,
+  entity: UprightEntity,
+  chunkManager: ChunkManager
+): boolean {
+  const minD = Math.floor(entity.depth) + 1;
+  const maxD = Math.ceil(entity.depth) + 6;
+  const baseU = Math.round(entity.screenX / (TILE_WIDTH * 0.5));
+  const minU = baseU - 2;
+  const maxU = baseU + 2;
+
+  for (let d = minD; d <= maxD; d++) {
+    for (let u = minU; u <= maxU; u++) {
+      if (((d + u) & 1) !== 0) continue;
+      const wx = (d + u) >> 1;
+      const wy = (d - u) >> 1;
+      if (entity.skipTile && entity.skipTile.x === wx && entity.skipTile.y === wy) {
+        continue;
+      }
+
+      const tz = chunkManager.getElevationAt(wx, wy);
+      if (tz <= entity.groundZ + 0.02) continue;
+
+      if (isPointInTileDiamond(logicalX, logicalY, wx, wy, tz)) {
+        return true;
+      }
+
+      const top = worldToScreen(wx, wy, tz);
+      const relX = logicalX - top.x;
+      if (Math.abs(relX) > TILE_WIDTH * 0.5) continue;
+
+      const edgeY =
+        relX < 0
+          ? top.y + TILE_HEIGHT * 0.5 + (relX + TILE_WIDTH * 0.5) * 0.5
+          : top.y + TILE_HEIGHT - relX * 0.5;
+      const sideHeight =
+        relX < 0
+          ? tz - chunkManager.getElevationAt(wx, wy + 1)
+          : tz - chunkManager.getElevationAt(wx + 1, wy);
+
+      if (
+        sideHeight > 0 &&
+        logicalY >= edgeY &&
+        logicalY <= edgeY + sideHeight * ELEVATION_STEP
+      ) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function createCharacterEntity(character: CharacterRenderPayload): UprightEntity {
+  const charPos = worldToScreen(character.worldX, character.worldY, character.worldZ);
+  const footX = charPos.x;
+  const footY = charPos.y + TILE_HEIGHT * 0.5;
+  const charDrawX = Math.round(footX - character.sprite.width * 0.5);
+  const charDrawY = Math.round(footY - character.sprite.height + 1);
+  const charDepth = character.depthOrder ?? character.worldX + character.worldY;
+
+  return {
+    kind: 'character',
+    worldX: character.worldX,
+    worldY: character.worldY,
+    groundZ: character.occlusionZ ?? character.worldZ,
+    depth: charDepth,
+    screenX: footX,
+    screenY: footY,
+    bbox: {
+      left: Math.min(charDrawX, Math.round(footX - 3)),
+      top: charDrawY,
+      right: Math.max(charDrawX + character.sprite.width, Math.round(footX + 3)),
+      bottom: Math.max(charDrawY + character.sprite.height, Math.round(footY + 1)),
+    },
+    treeDrawX: charDrawX,
+    treeDrawY: charDrawY,
+    character,
+    skipTile: character.activeClimbTarget ?? null,
+  };
+}
+
+function sortUprightEntities(entities: UprightEntity[]): void {
+  entities.sort((a, b) => {
+    if (Math.abs(a.depth - b.depth) > 1e-4) {
+      return a.depth - b.depth;
+    }
+    if (Math.abs(a.groundZ - b.groundZ) > 1e-4) {
+      return a.groundZ - b.groundZ;
+    }
+    if (Math.abs(a.screenY - b.screenY) > 1e-4) {
+      return a.screenY - b.screenY;
+    }
+    if (a.kind !== b.kind) {
+      return a.kind === 'tree' ? -1 : 1;
+    }
+    return a.screenX - b.screenX;
+  });
+}
+
+/**
+ * Hit-tests logical screen coordinates against visible trees (sprite pixels first
+ * in front-to-back order, then the logical ground tile) while respecting character
+ * foreground priority and raised terrain occlusion.
+ */
+export function pickTreeAtScreen(
+  logicalX: number,
+  logicalY: number,
+  camera: IsometricCamera,
+  viewportW: number,
+  viewportH: number,
+  chunkManager: ChunkManager,
+  assets: TerrainAssets,
+  character: CharacterRenderPayload | null,
+  highlightedTree: GridPoint | null = null
+): GridPoint | null {
+  const bounds = computeVisibleWorldBounds(camera, viewportW, viewportH);
+  const minD = bounds.minX + bounds.minY;
+  const maxD = bounds.maxX + bounds.maxY;
+
+  const uprightEntities: UprightEntity[] = [];
+
+  for (let d = minD; d <= maxD; d++) {
+    const startX = Math.max(bounds.minX, d - bounds.maxY);
+    const endX = Math.min(bounds.maxX, d - bounds.minY);
+
+    for (let wx = startX; wx <= endX; wx++) {
+      const wy = d - wx;
+      const vegVariant = chunkManager.getVegetationAt(wx, wy);
+      if (vegVariant === 0) continue;
+
+      const biome = chunkManager.getBiomeAt(wx, wy);
+      const isHighlighted =
+        highlightedTree !== null &&
+        highlightedTree.x === wx &&
+        highlightedTree.y === wy;
+      const vegSpec = chunkManager.vegetationRegistry.getSpriteSpec(
+        assets,
+        biome,
+        vegVariant,
+        isHighlighted
+      );
+      if (!vegSpec) continue;
+
+      const z = chunkManager.getElevationAt(wx, wy);
+      const pos = worldToScreen(wx, wy, z);
+      const drawX = Math.round(pos.x - TILE_WIDTH * 0.5);
+      const drawY = Math.round(pos.y);
+      const tileCenterX = drawX + TILE_WIDTH * 0.5;
+      const tileCenterY = drawY + TILE_HEIGHT * 0.5;
+      const vegDrawX = tileCenterX - vegSpec.anchorX;
+      const vegDrawY = tileCenterY - vegSpec.anchorY;
+
+      uprightEntities.push({
+        kind: 'tree',
+        worldX: wx,
+        worldY: wy,
+        groundZ: z,
+        depth: d,
+        screenX: tileCenterX,
+        screenY: tileCenterY,
+        bbox: {
+          left: Math.floor(vegDrawX),
+          top: Math.floor(vegDrawY),
+          right: Math.ceil(vegDrawX + vegSpec.width),
+          bottom: Math.ceil(vegDrawY + vegSpec.height),
+        },
+        treeImg: vegSpec.image,
+        treeDrawX: vegDrawX,
+        treeDrawY: vegDrawY,
+      });
+    }
+  }
+
+  if (character) {
+    uprightEntities.push(createCharacterEntity(character));
+  }
+
+  sortUprightEntities(uprightEntities);
+
+  // Check visible sprites front-to-back
+  for (let i = uprightEntities.length - 1; i >= 0; i--) {
+    const entity = uprightEntities[i];
+    if (
+      logicalX < entity.bbox.left ||
+      logicalX >= entity.bbox.right ||
+      logicalY < entity.bbox.top ||
+      logicalY >= entity.bbox.bottom
+    ) {
+      continue;
+    }
+
+    if (isPointOccludedByRaisedTerrain(logicalX, logicalY, entity, chunkManager)) {
+      continue;
+    }
+
+    if (entity.kind === 'character' && entity.character) {
+      if (
+        isOpaqueSpritePixel(
+          entity.character.sprite,
+          entity.treeDrawX!,
+          entity.treeDrawY!,
+          logicalX,
+          logicalY
+        )
+      ) {
+        return null;
+      }
+      continue;
+    }
+
+    if (entity.kind === 'tree' && entity.treeImg) {
+      if (
+        isOpaqueSpritePixel(
+          entity.treeImg,
+          entity.treeDrawX!,
+          entity.treeDrawY!,
+          logicalX,
+          logicalY
+        )
+      ) {
+        return { x: entity.worldX, y: entity.worldY };
+      }
+    }
+  }
+
+  // Fallback: also allow selecting a tree by tapping anywhere on its logical ground tile
+  const pickedTile = pickTileAtScreen(logicalX, logicalY, (tx, ty) =>
+    chunkManager.getElevationAt(tx, ty, true)
+  );
+  if (chunkManager.getTreeAt(pickedTile.x, pickedTile.y, true) !== TreeType.None) {
+    return { x: pickedTile.x, y: pickedTile.y };
+  }
+
+  return null;
+}
+
 /**
  * Renders the isometric world using a clean two-pass pipeline:
  * 1. Terrain floor tiles, exposed vertical cliff walls, back edge highlights, and ground target marker.
@@ -468,7 +770,8 @@ export function renderIsometricWorld(
   targetHighlight: TargetHighlight | null = null,
   timeSeconds = 0,
   tileOpacities?: Map<string, number>,
-  dpr = 1
+  dpr = 1,
+  highlightedTree: GridPoint | null = null
 ): void {
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -558,10 +861,15 @@ export function renderIsometricWorld(
 
       const vegVariant = chunkManager.getVegetationAt(wx, wy);
       if (vegVariant !== 0) {
+        const isHighlighted =
+          highlightedTree !== null &&
+          highlightedTree.x === wx &&
+          highlightedTree.y === wy;
         const vegSpec = chunkManager.vegetationRegistry.getSpriteSpec(
           assets,
           biome,
-          vegVariant
+          vegVariant,
+          isHighlighted
         );
         if (vegSpec) {
           // Reuse the terrain tile's exact projected diamond center
@@ -595,47 +903,10 @@ export function renderIsometricWorld(
 
   // Pass 2: Add character and depth-sort all upright entities by ground position
   if (character) {
-    const charPos = worldToScreen(character.worldX, character.worldY, character.worldZ);
-    const footX = charPos.x;
-    const footY = charPos.y + TILE_HEIGHT * 0.5;
-    const charDrawX = Math.round(footX - character.sprite.width * 0.5);
-    const charDrawY = Math.round(footY - character.sprite.height + 1);
-    const charDepth = character.depthOrder ?? character.worldX + character.worldY;
-
-    uprightEntities.push({
-      kind: 'character',
-      worldX: character.worldX,
-      worldY: character.worldY,
-      groundZ: character.occlusionZ ?? character.worldZ,
-      depth: charDepth,
-      screenX: footX,
-      screenY: footY,
-      bbox: {
-        left: Math.min(charDrawX, Math.round(footX - 3)),
-        top: charDrawY,
-        right: Math.max(charDrawX + character.sprite.width, Math.round(footX + 3)),
-        bottom: Math.max(charDrawY + character.sprite.height, Math.round(footY + 1)),
-      },
-      character,
-      skipTile: character.activeClimbTarget ?? null,
-    });
+    uprightEntities.push(createCharacterEntity(character));
   }
 
-  uprightEntities.sort((a, b) => {
-    if (Math.abs(a.depth - b.depth) > 1e-4) {
-      return a.depth - b.depth;
-    }
-    if (Math.abs(a.groundZ - b.groundZ) > 1e-4) {
-      return a.groundZ - b.groundZ;
-    }
-    if (Math.abs(a.screenY - b.screenY) > 1e-4) {
-      return a.screenY - b.screenY;
-    }
-    if (a.kind !== b.kind) {
-      return a.kind === 'tree' ? -1 : 1;
-    }
-    return a.screenX - b.screenX;
-  });
+  sortUprightEntities(uprightEntities);
 
   for (const entity of uprightEntities) {
     if (entity.kind === 'character' && entity.character) {

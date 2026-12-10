@@ -5,16 +5,21 @@ import {
   TREE_WIDTH,
   TreeType,
 } from '../types/world';
-import { getTreeImage, TerrainAssets } from './assets';
+import { getTreeSprite, TerrainAssets } from './assets';
 import { BiomeGenerator } from './biomeGenerator';
 import { ElevationGenerator } from './elevationGenerator';
 import { DEFAULT_TREE_CONFIG, TreeGenerator } from './treeGenerator';
 
 /**
  * Exact trunk/root ground-contact pixel inside the 31x43 grass tree sprite.
+ * Highlighted 33x45 sprites add a 1px outline border on all 4 sides, so their
+ * anchor shifts by (+1, +1) to keep every tree pixel locked in the exact same position.
  */
 export const GRASS_TREE_ANCHOR_X = TREE_WIDTH / 2;
 export const GRASS_TREE_ANCHOR_Y = 41;
+export const TREE_HIGHLIGHT_BORDER_PX = 1;
+export const TREE_HIGHLIGHTED_WIDTH = TREE_WIDTH + TREE_HIGHLIGHT_BORDER_PX * 2;
+export const TREE_HIGHLIGHTED_HEIGHT = TREE_HEIGHT + TREE_HIGHLIGHT_BORDER_PX * 2;
 
 export interface VegetationSpriteSpec {
   image: HTMLImageElement;
@@ -40,7 +45,8 @@ export interface BiomeVegetationConfig {
   blocksMovement: (variantId: number) => boolean;
   getSpriteSpec: (
     assets: TerrainAssets,
-    variantId: number
+    variantId: number,
+    highlighted?: boolean
   ) => VegetationSpriteSpec | null;
   createGenerator: (
     worldSeed: number,
@@ -83,12 +89,13 @@ export class VegetationRegistry {
   getSpriteSpec(
     assets: TerrainAssets,
     biome: Biome,
-    variantId: number
+    variantId: number,
+    highlighted = false
   ): VegetationSpriteSpec | null {
     if (variantId === 0) return null;
     const config = this.configs.get(biome);
     if (!config) return null;
-    return config.getSpriteSpec(assets, variantId);
+    return config.getSpriteSpec(assets, variantId, highlighted);
   }
 
   blocksMovement(biome: Biome, variantId: number): boolean {
@@ -103,9 +110,25 @@ export const GRASS_VEGETATION_CONFIG: BiomeVegetationConfig = {
   biome: Biome.Grass,
   id: 'grass-trees',
   blocksMovement: (variantId: number) => variantId !== TreeType.None,
-  getSpriteSpec: (assets: TerrainAssets, variantId: number) => {
-    const image = getTreeImage(assets, variantId as TreeType);
+  getSpriteSpec: (assets: TerrainAssets, variantId: number, highlighted = false) => {
+    const image = getTreeSprite(
+      assets,
+      'tree1',
+      Biome.Grass,
+      variantId as TreeType,
+      highlighted
+    );
     if (!image) return null;
+    if (highlighted) {
+      return {
+        image,
+        width: TREE_HIGHLIGHTED_WIDTH,
+        height: TREE_HIGHLIGHTED_HEIGHT,
+        anchorX: GRASS_TREE_ANCHOR_X + TREE_HIGHLIGHT_BORDER_PX,
+        anchorY: GRASS_TREE_ANCHOR_Y + TREE_HIGHLIGHT_BORDER_PX,
+        blocksMovement: true,
+      };
+    }
     return {
       image,
       width: TREE_WIDTH,

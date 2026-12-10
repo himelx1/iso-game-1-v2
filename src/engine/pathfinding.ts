@@ -134,10 +134,34 @@ function canStep(
   return true;
 }
 
+const CARDINAL_OFFSETS: ReadonlyArray<readonly [number, number]> = [
+  [0, -1], // North
+  [0, 1],  // South
+  [1, 0],  // East
+  [-1, 0], // West
+];
+
+function minOctileToGoals(
+  x: number,
+  y: number,
+  goals: ReadonlyArray<GridPoint>
+): number {
+  let best = Infinity;
+  for (let i = 0; i < goals.length; i++) {
+    const d = octileDistance(x, y, goals[i].x, goals[i].y);
+    if (d < best) {
+      best = d;
+    }
+  }
+  return best;
+}
+
 /**
  * Computes an 8-direction elevation- and collision-aware A* path from start to goal.
- * If goal is occupied by a tree or unreachable, returns a valid path to the closest
- * reachable non-tree tile.
+ * - If goal is walkable, paths to exact goal (or closest reachable tile if blocked by terrain).
+ * - If goal is blocked by an obstacle (such as a tree), inspects only its 4 cardinal
+ *   neighbors (N, S, E, W) and paths to the reachable neighbor with the shortest A* path.
+ *   If all 4 cardinal neighbors are blocked or unreachable, returns [] (no movement).
  */
 export function findElevationPath(
   chunkManager: ChunkManager,
@@ -157,19 +181,36 @@ export function findElevationPath(
   }
 
   const goalBlocked = chunkManager.isTreeBlocked(gx, gy, true);
-  if (goalBlocked && Math.max(Math.abs(sx - gx), Math.abs(sy - gy)) <= 1) {
-    return [];
-  }
+  let targetGoals: GridPoint[];
+  const targetGoalKeys = new Set<string>();
 
-  const effectiveLimit = goalBlocked
-    ? Math.min(maxIterations, 1500)
-    : maxIterations;
+  if (goalBlocked) {
+    targetGoals = [];
+    for (const [dx, dy] of CARDINAL_OFFSETS) {
+      const nx = gx + dx;
+      const ny = gy + dy;
+      if (!chunkManager.isTreeBlocked(nx, ny, true)) {
+        // Already standing on one of the valid cardinal neighbors: no movement needed
+        if (nx === sx && ny === sy) {
+          return [];
+        }
+        targetGoals.push({ x: nx, y: ny });
+        targetGoalKeys.add(keyOf(nx, ny));
+      }
+    }
+    if (targetGoals.length === 0) {
+      return [];
+    }
+  } else {
+    targetGoals = [{ x: gx, y: gy }];
+    targetGoalKeys.add(keyOf(gx, gy));
+  }
 
   const open = new MinHeap();
   const closed = new Set<string>();
   const nodes = new Map<string, AStarNode>();
 
-  const startH = octileDistance(sx, sy, gx, gy);
+  const startH = minOctileToGoals(sx, sy, targetGoals);
   const startKey = keyOf(sx, sy);
   const startNode: AStarNode = {
     x: sx,
@@ -184,9 +225,10 @@ export function findElevationPath(
   open.push(startNode);
 
   let closestNode = startNode;
+  let reachedGoal: AStarNode | null = null;
   let iterations = 0;
 
-  while (open.size > 0 && iterations < effectiveLimit) {
+  while (open.size > 0 && iterations < maxIterations) {
     const current = open.pop()!;
     const cKey = keyOf(current.x, current.y);
 
@@ -198,16 +240,8 @@ export function findElevationPath(
       closestNode = current;
     }
 
-    if (current.x === gx && current.y === gy) {
-      closestNode = current;
-      break;
-    }
-
-    if (
-      goalBlocked &&
-      Math.max(Math.abs(current.x - gx), Math.abs(current.y - gy)) <= 1
-    ) {
-      closestNode = current;
+    if (targetGoalKeys.has(cKey)) {
+      reachedGoal = current;
       break;
     }
 
@@ -227,7 +261,7 @@ export function findElevationPath(
         continue;
       }
 
-      const h = octileDistance(nx, ny, gx, gy);
+      const h = minOctileToGoals(nx, ny, targetGoals);
       const nextNode: AStarNode = {
         x: nx,
         y: ny,
@@ -241,9 +275,15 @@ export function findElevationPath(
     }
   }
 
+  // When tapping a blocked obstacle, never move unless one of the 4 cardinal neighbors was reached
+  const endNode = goalBlocked ? reachedGoal : reachedGoal ?? closestNode;
+  if (!endNode) {
+    return [];
+  }
+
   // Reconstruct path (excluding start tile)
   const path: GridPoint[] = [];
-  let trace: AStarNode | undefined = closestNode;
+  let trace: AStarNode | undefined = endNode;
   while (trace && trace.parentKey !== null) {
     path.push({ x: trace.x, y: trace.y });
     trace = nodes.get(trace.parentKey);
