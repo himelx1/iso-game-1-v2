@@ -4,7 +4,7 @@ import {
   WorldGenVersion,
 } from '../types/world';
 import { sampleFbmNormalized, SimplexNoise2D } from './noise';
-import { createPrng, deriveStreamSeed } from './seed';
+import { createPrng, deriveStreamSeed, hashCoords01 } from './seed';
 
 export interface BiomeThresholds {
   /** Cold threshold below which snow forms (temperature < snowThreshold). */
@@ -20,6 +20,40 @@ export const DEFAULT_BIOME_THRESHOLDS: BiomeThresholds = {
   grassMoistureThreshold: 0.47,
   stoneRockinessThreshold: 0.65,
 };
+
+// Bounded spatial cell parameters for deterministic organic sub-patches.
+// Anchor stays in [6, 15] and max reach is 6, so every cluster stays strictly
+// within its 22x22 cell ([0, 21]) and can freely straddle 32x32 chunk borders
+// without colliding with clusters from neighboring cells.
+const PATCH_CELL_SIZE = 22;
+const PATCH_ANCHOR_MARGIN = 6;
+const PATCH_MAX_REACH = 6;
+const PATCH_SPAWN_CHANCE = 0.58;
+const GRASS_POCKET_MIN = 5;
+const GRASS_POCKET_MAX = 30;
+const DESERT_POCKET_MIN = 5;
+const DESERT_POCKET_MAX = 25;
+const PATCH_CACHE_LIMIT = 1024;
+
+const PATCH_ANCHOR_X_SALT = 0x41c64e6d;
+const PATCH_ANCHOR_Y_SALT = 0x3039a1b7;
+const PATCH_SPAWN_SALT = 0x5d2e9c13;
+const PATCH_BIOME_SALT = 0x6f8b3d41;
+const PATCH_SIZE_SALT = 0x7a9c5e29;
+const PATCH_GROWTH_SALT = 0x8b1d7f35;
+
+const PATCH_ORTHO_DIRS: ReadonlyArray<readonly [number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+];
+
+interface PatchCellData {
+  anchorTerritory: Biome;
+  patchBiome: Biome;
+  localTileIndices: Set<number>;
+}
 
 interface WarpedNoiseField {
   primary: SimplexNoise2D;
@@ -81,8 +115,8 @@ function sampleWarpedField(
  * Independent deterministic biome generator.
  * - worldGenVersion = 1: Legacy 2-biome (Grass, Snow) generator preserved for older saved worlds.
  * - worldGenVersion = 2: 4-biome (Grass, Snow, Desert, Stone) generator using three large-scale
- *   domain-warped Simplex noise fields (temperature, moisture, and rocky formation) evaluated
- *   purely from global world coordinates.
+ *   domain-warped Simplex noise fields (temperature, moisture, and rocky formation) plus
+ *   seeded organic sub-patch pockets inside Grass and Desert territories.
  */
 export class BiomeGenerator {
   readonly worldSeed: number;
@@ -96,6 +130,9 @@ export class BiomeGenerator {
   private readonly temperatureField: WarpedNoiseField;
   private readonly moistureField: WarpedNoiseField;
   private readonly rockinessField: WarpedNoiseField;
+
+  // Deterministic bounded cache for computed 22x22 sub-patch cells
+  private readonly patchCellCache = new Map<string, PatchCellData | null>();
 
   constructor(
     worldSeed: number,
@@ -170,7 +207,7 @@ export class BiomeGenerator {
     return sampleWarpedField(this.rockinessField, worldX, worldY);
   }
 
-  private rawBiomeAt(worldX: number, worldY: number): Biome {
+  private rawTerritoryAt(worldX: number, worldY: number): Biome {
     if (this.worldGenVersion === 1) {
       return this.sampleField(worldX, worldY) >= 0.5 ? Biome.Snow : Biome.Grass;
     }
@@ -212,26 +249,190 @@ export class BiomeGenerator {
   }
 
   /**
-   * Pure deterministic biome lookup at global coordinates (worldX, worldY).
-   * Eliminates rare 1-tile contour specks deterministically across chunk borders.
+   * Returns the main smoothed biome territory at global coordinates (before sub-patches).
    */
-  getBiomeAt(worldX: number, worldY: number): Biome {
-    const center = this.rawBiomeAt(worldX, worldY);
+  getTerritoryAt(worldX: number, worldY: number): Biome {
+    const center = this.rawTerritoryAt(worldX, worldY);
     if (this.worldGenVersion === 1) {
       return center;
     }
 
-    const n = this.rawBiomeAt(worldX, worldY - 1);
-    const s = this.rawBiomeAt(worldX, worldY + 1);
-    const w = this.rawBiomeAt(worldX - 1, worldY);
-    const e = this.rawBiomeAt(worldX + 1, worldY);
+    const n = this.rawTerritoryAt(worldX, worldY - 1);
+    const s = this.rawTerritoryAt(worldX, worldY + 1);
+    const w = this.rawTerritoryAt(worldX - 1, worldY);
+    const e = this.rawTerritoryAt(worldX + 1, worldY);
     return this.resolveSmoothedBiome(center, n, s, w, e);
   }
 
   /**
-   * Fills a width x height Uint8Array with biomes starting at (originX, originY),
-   * caching raw biome samples across a 1-tile border so output is bit-for-bit
-   * identical to getBiomeAt().
+   * Generates or retrieves the deterministic organic sub-patch cluster for a 22x22 cell.
+   * - Inside Grass territory: Desert or Stone pockets (5..30 tiles), never Snow.
+   * - Inside Desert territory: Grass or Stone pockets (5..25 tiles), never Snow.
+   * - Inside Snow or Stone territory: never generates sub-patches.
+   */
+  private getPatchForCell(cellX: number, cellY: number): PatchCellData | null {
+    const key = `${cellX},${cellY}`;
+    if (this.patchCellCache.has(key)) {
+      return this.patchCellCache.get(key) ?? null;
+    }
+
+    const span = PATCH_CELL_SIZE - PATCH_ANCHOR_MARGIN * 2;
+    const cellOriginX = cellX * PATCH_CELL_SIZE;
+    const cellOriginY = cellY * PATCH_CELL_SIZE;
+    const ax =
+      cellOriginX +
+      PATCH_ANCHOR_MARGIN +
+      Math.floor(
+        hashCoords01(this.worldSeed, cellX, cellY, PATCH_ANCHOR_X_SALT) * span
+      );
+    const ay =
+      cellOriginY +
+      PATCH_ANCHOR_MARGIN +
+      Math.floor(
+        hashCoords01(this.worldSeed, cellX, cellY, PATCH_ANCHOR_Y_SALT) * span
+      );
+
+    const anchorTerritory = this.getTerritoryAt(ax, ay);
+    let result: PatchCellData | null = null;
+
+    if (
+      (anchorTerritory === Biome.Grass || anchorTerritory === Biome.Desert) &&
+      hashCoords01(this.worldSeed, cellX, cellY, PATCH_SPAWN_SALT) <
+        PATCH_SPAWN_CHANCE
+    ) {
+      const biomeRoll = hashCoords01(
+        this.worldSeed,
+        cellX,
+        cellY,
+        PATCH_BIOME_SALT
+      );
+      const patchBiome =
+        anchorTerritory === Biome.Grass
+          ? biomeRoll < 0.5
+            ? Biome.Desert
+            : Biome.Stone
+          : biomeRoll < 0.5
+          ? Biome.Grass
+          : Biome.Stone;
+
+      const minSize =
+        anchorTerritory === Biome.Grass ? GRASS_POCKET_MIN : DESERT_POCKET_MIN;
+      const maxSize =
+        anchorTerritory === Biome.Grass ? GRASS_POCKET_MAX : DESERT_POCKET_MAX;
+      const sizeRoll = hashCoords01(
+        this.worldSeed,
+        cellX,
+        cellY,
+        PATCH_SIZE_SALT
+      );
+      const targetSize =
+        minSize + Math.floor(sizeRoll * (maxSize - minSize + 1));
+
+      // Seeded organic 4-connected cluster growth strictly inside [ax-6..ax+6, ay-6..ay+6]
+      // and strictly confined to matching territory tiles
+      const visited = new Set<number>();
+      const localTileIndices = new Set<number>();
+      const frontier: Array<{ wx: number; wy: number; score: number }> = [];
+
+      const startLocalIdx = (ay - cellOriginY) * PATCH_CELL_SIZE + (ax - cellOriginX);
+      visited.add(startLocalIdx);
+      localTileIndices.add(startLocalIdx);
+
+      const pushNeighbors = (px: number, py: number) => {
+        for (const [dx, dy] of PATCH_ORTHO_DIRS) {
+          const nx = px + dx;
+          const ny = py + dy;
+          if (
+            Math.abs(nx - ax) > PATCH_MAX_REACH ||
+            Math.abs(ny - ay) > PATCH_MAX_REACH
+          ) {
+            continue;
+          }
+          const lIdx = (ny - cellOriginY) * PATCH_CELL_SIZE + (nx - cellOriginX);
+          if (visited.has(lIdx)) continue;
+          visited.add(lIdx);
+
+          if (this.getTerritoryAt(nx, ny) !== anchorTerritory) {
+            continue;
+          }
+
+          const dist = Math.hypot(nx - ax, ny - ay);
+          const score =
+            hashCoords01(this.worldSeed, nx, ny, PATCH_GROWTH_SALT) +
+            dist * 0.14;
+          frontier.push({ wx: nx, wy: ny, score });
+        }
+      };
+
+      pushNeighbors(ax, ay);
+
+      while (localTileIndices.size < targetSize && frontier.length > 0) {
+        let bestIdx = 0;
+        for (let i = 1; i < frontier.length; i++) {
+          if (frontier[i].score < frontier[bestIdx].score) {
+            bestIdx = i;
+          }
+        }
+        const picked = frontier[bestIdx];
+        frontier[bestIdx] = frontier[frontier.length - 1];
+        frontier.pop();
+
+        const lIdx =
+          (picked.wy - cellOriginY) * PATCH_CELL_SIZE +
+          (picked.wx - cellOriginX);
+        localTileIndices.add(lIdx);
+        pushNeighbors(picked.wx, picked.wy);
+      }
+
+      if (localTileIndices.size >= minSize) {
+        result = {
+          anchorTerritory,
+          patchBiome,
+          localTileIndices,
+        };
+      }
+    }
+
+    if (this.patchCellCache.size >= PATCH_CACHE_LIMIT) {
+      const oldestKey = this.patchCellCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.patchCellCache.delete(oldestKey);
+      }
+    }
+    this.patchCellCache.set(key, result);
+    return result;
+  }
+
+  /**
+   * Pure deterministic final tile biome lookup at global coordinates (worldX, worldY),
+   * resolving territory first and then seeded organic sub-patches.
+   */
+  getBiomeAt(worldX: number, worldY: number): Biome {
+    const territory = this.getTerritoryAt(worldX, worldY);
+    if (
+      this.worldGenVersion === 1 ||
+      (territory !== Biome.Grass && territory !== Biome.Desert)
+    ) {
+      return territory;
+    }
+
+    const cellX = Math.floor(worldX / PATCH_CELL_SIZE);
+    const cellY = Math.floor(worldY / PATCH_CELL_SIZE);
+    const patch = this.getPatchForCell(cellX, cellY);
+    if (patch && patch.anchorTerritory === territory) {
+      const lx = worldX - cellX * PATCH_CELL_SIZE;
+      const ly = worldY - cellY * PATCH_CELL_SIZE;
+      if (patch.localTileIndices.has(ly * PATCH_CELL_SIZE + lx)) {
+        return patch.patchBiome;
+      }
+    }
+
+    return territory;
+  }
+
+  /**
+   * Fills a width x height Uint8Array with final resolved tile biomes starting at
+   * (originX, originY), producing bit-for-bit identical output to getBiomeAt().
    */
   fillBiomeGrid(
     originX: number,
@@ -245,7 +446,7 @@ export class BiomeGenerator {
         const wy = originY + y;
         const rowOffset = y * width;
         for (let x = 0; x < width; x++) {
-          out[rowOffset + x] = this.rawBiomeAt(originX + x, wy);
+          out[rowOffset + x] = this.rawTerritoryAt(originX + x, wy);
         }
       }
       return;
@@ -259,7 +460,7 @@ export class BiomeGenerator {
       const wy = originY + py - 1;
       const rowOffset = py * padW;
       for (let px = 0; px < padW; px++) {
-        raw[rowOffset + px] = this.rawBiomeAt(originX + px - 1, wy);
+        raw[rowOffset + px] = this.rawTerritoryAt(originX + px - 1, wy);
       }
     }
 
@@ -277,6 +478,41 @@ export class BiomeGenerator {
           raw[rIdx - 1] as Biome,
           raw[rIdx + 1] as Biome
         );
+      }
+    }
+
+    if (width <= 0 || height <= 0) {
+      return;
+    }
+
+    // Apply seeded organic sub-patches across overlapping 22x22 cells
+    const minCellX = Math.floor(originX / PATCH_CELL_SIZE);
+    const maxCellX = Math.floor((originX + width - 1) / PATCH_CELL_SIZE);
+    const minCellY = Math.floor(originY / PATCH_CELL_SIZE);
+    const maxCellY = Math.floor((originY + height - 1) / PATCH_CELL_SIZE);
+
+    for (let cellY = minCellY; cellY <= maxCellY; cellY++) {
+      const cellOriginY = cellY * PATCH_CELL_SIZE;
+      for (let cellX = minCellX; cellX <= maxCellX; cellX++) {
+        const patch = this.getPatchForCell(cellX, cellY);
+        if (!patch) continue;
+
+        const cellOriginX = cellX * PATCH_CELL_SIZE;
+        for (const lIdx of patch.localTileIndices) {
+          const lx = lIdx % PATCH_CELL_SIZE;
+          const ly = (lIdx / PATCH_CELL_SIZE) | 0;
+          const wx = cellOriginX + lx;
+          const wy = cellOriginY + ly;
+          const gx = wx - originX;
+          const gy = wy - originY;
+          if (gx < 0 || gx >= width || gy < 0 || gy >= height) {
+            continue;
+          }
+          const outIdx = gy * width + gx;
+          if (out[outIdx] === patch.anchorTerritory) {
+            out[outIdx] = patch.patchBiome;
+          }
+        }
       }
     }
   }

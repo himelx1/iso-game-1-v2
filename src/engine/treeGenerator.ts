@@ -474,6 +474,15 @@ export class TreeGenerator {
     const originX = chunkX * CHUNK_SIZE;
     const originY = chunkY * CHUNK_SIZE;
 
+    const haloBiomes = new Uint8Array(candCount);
+    this.biomeGen.fillBiomeGrid(
+      originX - totalHalo,
+      originY - totalHalo,
+      candSize,
+      candSize,
+      haloBiomes
+    );
+
     // Step 1: Candidate evaluation over candidate halo
     for (let cy = 0; cy < candSize; cy++) {
       const wy = originY + cy - totalHalo;
@@ -491,7 +500,7 @@ export class TreeGenerator {
           ly >= 0 &&
           ly < CHUNK_SIZE
             ? chunkBiomes[ly * CHUNK_SIZE + lx] === Biome.Grass
-            : this.biomeGen.getBiomeAt(wx, wy) === Biome.Grass;
+            : haloBiomes[idx] === Biome.Grass;
 
         if (!isGrass) continue;
 
