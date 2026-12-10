@@ -6,7 +6,6 @@ import {
   TILE_WIDTH,
   TREE_HEIGHT,
   TREE_WIDTH,
-  TreeType,
 } from '../types/world';
 import {
   BiomeSidePalette,
@@ -741,11 +740,11 @@ export function pickTreeAtScreen(
     }
   }
 
-  // Fallback: also allow selecting a tree by tapping anywhere on its logical ground tile
+  // Fallback: also allow selecting a tree/cactus by tapping anywhere on its logical ground tile
   const pickedTile = pickTileAtScreen(logicalX, logicalY, (tx, ty) =>
     chunkManager.getElevationAt(tx, ty, true)
   );
-  if (chunkManager.getTreeAt(pickedTile.x, pickedTile.y, true) !== TreeType.None) {
+  if (chunkManager.getVegetationAt(pickedTile.x, pickedTile.y, true) !== 0) {
     return { x: pickedTile.x, y: pickedTile.y };
   }
 

@@ -1,12 +1,19 @@
 import {
   Biome,
   CHUNK_SIZE,
+  DesertVegetationType,
   TREE_HEIGHT,
   TREE_WIDTH,
   TreeType,
 } from '../types/world';
-import { getTreeSprite, TerrainAssets } from './assets';
+import { getTreeSprite, getTreeVariantSprite, TerrainAssets } from './assets';
 import { BiomeGenerator } from './biomeGenerator';
+import {
+  DEFAULT_DESERT_VEGETATION_CONFIG,
+  DESERT_VEGETATION_VARIANTS,
+  DesertVegetationGenerator,
+  WeightedDesertVariant,
+} from './desertVegetationGenerator';
 import { ElevationGenerator } from './elevationGenerator';
 import { DEFAULT_TREE_CONFIG, TreeGenerator } from './treeGenerator';
 
@@ -20,6 +27,10 @@ export const GRASS_TREE_ANCHOR_Y = 41;
 export const TREE_HIGHLIGHT_BORDER_PX = 1;
 export const TREE_HIGHLIGHTED_WIDTH = TREE_WIDTH + TREE_HIGHLIGHT_BORDER_PX * 2;
 export const TREE_HIGHLIGHTED_HEIGHT = TREE_HEIGHT + TREE_HIGHLIGHT_BORDER_PX * 2;
+
+const DESERT_VARIANT_MAP = new Map<number, WeightedDesertVariant>(
+  DESERT_VEGETATION_VARIANTS.map((v) => [v.variantId, v])
+);
 
 export interface VegetationSpriteSpec {
   image: HTMLImageElement;
@@ -145,16 +156,67 @@ export const GRASS_VEGETATION_CONFIG: BiomeVegetationConfig = {
   ) => new TreeGenerator(worldSeed, biomeGen, elevationGen, DEFAULT_TREE_CONFIG),
 };
 
+export const DESERT_VEGETATION_CONFIG: BiomeVegetationConfig = {
+  biome: Biome.Desert,
+  id: 'desert-cacti',
+  blocksMovement: (variantId: number) => {
+    if (variantId === DesertVegetationType.None) return false;
+    return DESERT_VARIANT_MAP.get(variantId)?.blocksMovement ?? true;
+  },
+  getSpriteSpec: (assets: TerrainAssets, variantId: number, highlighted = false) => {
+    const spec = DESERT_VARIANT_MAP.get(variantId);
+    if (!spec) return null;
+    const image = getTreeVariantSprite(
+      assets,
+      spec.model,
+      Biome.Desert,
+      spec.variantKey,
+      highlighted
+    );
+    if (!image) return null;
+    if (highlighted) {
+      return {
+        image,
+        width: spec.width + TREE_HIGHLIGHT_BORDER_PX * 2,
+        height: spec.height + TREE_HIGHLIGHT_BORDER_PX * 2,
+        anchorX: spec.anchorX + TREE_HIGHLIGHT_BORDER_PX,
+        anchorY: spec.anchorY + TREE_HIGHLIGHT_BORDER_PX,
+        blocksMovement: spec.blocksMovement,
+      };
+    }
+    return {
+      image,
+      width: spec.width,
+      height: spec.height,
+      anchorX: spec.anchorX,
+      anchorY: spec.anchorY,
+      blocksMovement: spec.blocksMovement,
+    };
+  },
+  createGenerator: (
+    worldSeed: number,
+    biomeGen: BiomeGenerator,
+    elevationGen: ElevationGenerator
+  ) =>
+    new DesertVegetationGenerator(
+      worldSeed,
+      biomeGen,
+      elevationGen,
+      DEFAULT_DESERT_VEGETATION_CONFIG,
+      DESERT_VEGETATION_VARIANTS
+    ),
+};
+
 /**
  * Default world vegetation registry:
  * - Grass: existing Green/Yellow/Red trees with original density, spacing, and color rules.
+ * - Desert: dedicated multi-layer regional cactus vegetation (100% cactus weighted variant).
  * - Snow: no vegetation registered.
- * - Desert: no vegetation registered.
  * - Stone: no vegetation registered.
  */
-export const DEFAULT_VEGETATION_REGISTRY = new VegetationRegistry().register(
-  GRASS_VEGETATION_CONFIG
-);
+export const DEFAULT_VEGETATION_REGISTRY = new VegetationRegistry()
+  .register(GRASS_VEGETATION_CONFIG)
+  .register(DESERT_VEGETATION_CONFIG);
 
 /**
  * Coordinates per-biome vegetation generation for a specific world instance,

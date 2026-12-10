@@ -23,9 +23,14 @@ export const YELLOW_TREE_HIGHLIGHTED_URL =
 export const RED_TREE_HIGHLIGHTED_URL =
   'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/Tree/tree1-gressbiome-highlighet-redtree.png';
 
+export const DESERT_CACTUS_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/Tree/tree1-desertbiome-cactus-maintree.png';
+export const DESERT_CACTUS_HIGHLIGHTED_URL =
+  'https://raw.githubusercontent.com/mh1703876-creator/Assets/main/iso/Tree/tree1-desertbiome-cactus-highlight.png';
+
 export type TreeModelId = 'tree1' | (string & {});
 export type TreeBiomeId = 'grass' | 'snow' | 'desert' | 'stone' | (string & {});
-export type TreeColorId = 'green' | 'yellow' | 'red' | (string & {});
+export type TreeColorId = 'green' | 'yellow' | 'red' | 'cactus' | (string & {});
 
 export interface TreeVariantSpritePair {
   normal: HTMLImageElement;
@@ -59,6 +64,8 @@ export interface TerrainAssets {
   greenTreeHighlightedImage: HTMLImageElement;
   yellowTreeHighlightedImage: HTMLImageElement;
   redTreeHighlightedImage: HTMLImageElement;
+  desertCactusImage: HTMLImageElement;
+  desertCactusHighlightedImage: HTMLImageElement;
   trees: TreeAssetRegistry;
   grassSide: BiomeSidePalette;
   snowSide: BiomeSidePalette;
@@ -219,6 +226,8 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
       loadSingleImage(GREEN_TREE_HIGHLIGHTED_URL),
       loadSingleImage(YELLOW_TREE_HIGHLIGHTED_URL),
       loadSingleImage(RED_TREE_HIGHLIGHTED_URL),
+      loadSingleImage(DESERT_CACTUS_URL),
+      loadSingleImage(DESERT_CACTUS_HIGHLIGHTED_URL),
     ]).then(
       ([
         grassImage,
@@ -231,6 +240,8 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
         greenTreeHighlightedImage,
         yellowTreeHighlightedImage,
         redTreeHighlightedImage,
+        desertCactusImage,
+        desertCactusHighlightedImage,
       ]) => {
         const trees: TreeAssetRegistry = {
           tree1: {
@@ -248,6 +259,12 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
                 highlighted: redTreeHighlightedImage,
               },
             },
+            desert: {
+              cactus: {
+                normal: desertCactusImage,
+                highlighted: desertCactusHighlightedImage,
+              },
+            },
           },
         };
 
@@ -262,6 +279,8 @@ export function loadTerrainAssets(): Promise<TerrainAssets> {
           greenTreeHighlightedImage,
           yellowTreeHighlightedImage,
           redTreeHighlightedImage,
+          desertCactusImage,
+          desertCactusHighlightedImage,
           trees,
           grassSide: sampleSidePaletteFromImage(grassImage, DEFAULT_GRASS_SIDE),
           snowSide: sampleSidePaletteFromImage(snowImage, DEFAULT_SNOW_SIDE),
@@ -325,6 +344,19 @@ export function treeTypeToColorId(treeType: TreeType): TreeColorId | null {
   return null;
 }
 
+export function getTreeVariantSprite(
+  assets: TerrainAssets,
+  model: TreeModelId,
+  biome: Biome,
+  variantKey: TreeColorId,
+  highlighted = false
+): HTMLImageElement | null {
+  const biomeId = biomeToTreeBiomeId(biome);
+  const pair = assets.trees[model]?.[biomeId]?.[variantKey];
+  if (!pair) return null;
+  return highlighted ? pair.highlighted : pair.normal;
+}
+
 export function getTreeSprite(
   assets: TerrainAssets,
   model: TreeModelId,
@@ -334,10 +366,7 @@ export function getTreeSprite(
 ): HTMLImageElement | null {
   const colorId = treeTypeToColorId(treeType);
   if (!colorId) return null;
-  const biomeId = biomeToTreeBiomeId(biome);
-  const pair = assets.trees[model]?.[biomeId]?.[colorId];
-  if (!pair) return null;
-  return highlighted ? pair.highlighted : pair.normal;
+  return getTreeVariantSprite(assets, model, biome, colorId, highlighted);
 }
 
 export function getTreeImage(

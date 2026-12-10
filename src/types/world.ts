@@ -8,6 +8,9 @@ export const ELEVATION_STEP = 16;
 export const TREE_WIDTH = 31;
 export const TREE_HEIGHT = 43;
 
+export const DESERT_CACTUS_WIDTH = 32;
+export const DESERT_CACTUS_HEIGHT = 36;
+
 export enum Biome {
   Grass = 0,
   Snow = 1,
@@ -25,6 +28,11 @@ export enum TreeType {
   Green = 1,
   Yellow = 2,
   Red = 3,
+}
+
+export enum DesertVegetationType {
+  None = 0,
+  Cactus = 1,
 }
 
 export type Elevation = 0 | 1 | 2;
